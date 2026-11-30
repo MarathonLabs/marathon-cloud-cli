@@ -24,6 +24,14 @@ pub enum ApiError {
     GenericInvalidAuthenticationToken { error: ReqwestError },
     #[error("Invalid authentication token\ncode= {code}, message = {message}")]
     InvalidAuthenticationToken { code: String, message: String },
+    #[error(
+        "The API answered with a redirect{}; use the canonical HTTPS base URL \
+         (e.g. https://cloud.marathonlabs.io/api)",
+        .location.as_ref().map(|location| format!(" to {location}")).unwrap_or_default()
+    )]
+    Redirected { location: Option<String> },
+    #[error("Failed to upload a file: the storage answered with a redirect ({status_code})")]
+    UploadRedirected { status_code: StatusCode },
 }
 
 #[derive(Error, Debug, PartialEq)]

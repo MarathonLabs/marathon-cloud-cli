@@ -1,15 +1,16 @@
 use std::{
+    borrow::Cow,
     cmp::min,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use flate2::read::GzDecoder;
 use futures::StreamExt;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use reqwest::{Body, Client, StatusCode};
+use reqwest::{header::LOCATION, redirect, Body, Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::HashMap;
@@ -117,6 +118,9 @@ impl Default for RapiReqwestClient {
             client: Client::builder()
                 .pool_idle_timeout(Some(Duration::from_secs(20)))
                 .pool_max_idle_per_host(16)
+                // A redirect could take the request's credentials to another host: the
+                // artifacts' downloads follow theirs without them, see `followed_to_storage`.
+                .redirect(redirect::Policy::none())
                 .build()
                 .unwrap(),
         }
@@ -342,7 +346,10 @@ impl RapiClient for RapiReqwestClient {
     }
 
     async fn list_artifact(&self, jwt_token: &str, id: &str) -> Result<Vec<Artifact>> {
-        let url = format!("{}/v1/artifact/{}", self.base_url, id);
+        // With a slash after the run's ID, as a directory's ID ends: the API redirects a listing
+        // without, and the client doesn't follow redirects.
+        let slash = if id.ends_with('/') { "" } else { "/" };
+        let url = format!("{}/v1/artifact/{}{}", self.base_url, id, slash);
 
         let response = self
             .client
@@ -385,6 +392,7 @@ impl RapiClient for RapiReqwestClient {
             .header("Authorization", format!("Bearer {}", jwt_token))
             .send()
             .await?;
+        let src = followed_to_storage(&self.client, src, &self.api_key).await?;
 
         let response = api_error_adapter(src).await?;
         let is_gzip = response
@@ -492,7 +500,9 @@ fn vec_to_hashmap(
 
 async fn api_error_adapter(response: reqwest::Response) -> Result<reqwest::Response> {
     match response.error_for_status_ref() {
-        Ok(_) => Ok(response),
+        Ok(_) if response.status().is_success() => Ok(response),
+        // Neither a success nor an error to reqwest: a redirect, which this client doesn't follow.
+        Ok(_) => Err(redirected(&response).into()),
         Err(error) => {
             //Strip sensitive information
             let error = error.without_url();
@@ -522,6 +532,92 @@ async fn api_error_adapter(response: reqwest::Response) -> Result<reqwest::Respo
             }
         }
     }
+}
+
+/// The error for a redirect from the API: not followed, as the request's credentials would go
+/// along. Its target is shown without its query, fragment and userinfo, which can hold credentials.
+fn redirected(response: &Response) -> ApiError {
+    let location = response.headers().get(LOCATION);
+    let location = location.and_then(|location| location.to_str().ok());
+    let target = location.and_then(|location| response.url().join(location).ok());
+    let location = target.map(|mut target| {
+        target.set_query(None);
+        target.set_fragment(None);
+        let _ = target.set_username("");
+        let _ = target.set_password(None);
+        target.to_string()
+    });
+    ApiError::Redirected { location }
+}
+
+/// `response`, or when it's the API's 302 for the download of an artifact, the response of its
+/// target in the storage, another host, requested without the API key: the only redirect
+/// followed. A target with the API key in it, or a storage answering with another redirect, is
+/// an error.
+async fn followed_to_storage(
+    client: &Client,
+    response: Response,
+    api_key: &str,
+) -> Result<Response> {
+    if response.status() != StatusCode::FOUND {
+        return Ok(response);
+    }
+    let location = response.headers().get(LOCATION);
+    let location = location.and_then(|location| location.to_str().ok());
+    let Some(target) = location.and_then(|location| response.url().join(location).ok()) else {
+        bail!("The API redirected the download of an artifact without saying where to");
+    };
+    if carries_api_key(&target, api_key) {
+        bail!("The API redirected the download of an artifact to a URL with the API key");
+    }
+    let response = client.get(target).send().await?;
+    if response.status().is_redirection() {
+        bail!("The storage answered the download of an artifact with a redirect");
+    }
+    Ok(response)
+}
+
+/// Whether `url` has `api_key` anywhere in it: in its path, the names and values of its query,
+/// its fragment or its userinfo; as is, percent-encoded or form-encoded.
+fn carries_api_key(url: &Url, api_key: &str) -> bool {
+    if api_key.is_empty() {
+        return false;
+    }
+    // The whole URL as is and percent-decoded, and the query's names and values form-decoded,
+    // which also reads a `+` as a space.
+    let whole = [
+        Cow::Borrowed(url.as_str()),
+        Cow::Owned(percent_decoded(url.as_str())),
+    ];
+    let query = url.query_pairs().flat_map(|(name, value)| [name, value]);
+    whole
+        .into_iter()
+        .chain(query)
+        .any(|part| part.contains(api_key))
+}
+
+/// `text` with its `%XX` escapes decoded, read as UTF-8.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let escaped = bytes
+            .get(i + 1..i + 3)
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+        match escaped.filter(|_| byte == b'%') {
+            Some(hex) => {
+                let digit = |digit: u8| (digit as char).to_digit(16).unwrap_or_default() as u8;
+                decoded.push(digit(hex[0]) << 4 | digit(hex[1]));
+                i += 3;
+            }
+            None => {
+                decoded.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn retryable_io_error(error: &std::io::Error) -> bool {
@@ -643,7 +739,12 @@ async fn upload_to_s3(
             }
         }
 
-        api_error_adapter(s3_response?).await?;
+        let s3_response = s3_response?;
+        if s3_response.status().is_redirection() {
+            let status_code = s3_response.status();
+            return Err(ApiError::UploadRedirected { status_code }.into());
+        }
+        api_error_adapter(s3_response).await?;
         break;
     }
 
