@@ -7,7 +7,7 @@ mod validate;
 use anyhow::Result;
 use clap::CommandFactory;
 use clap::{Args, Parser, Subcommand};
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 use crate::cli::model::BatchIsolation;
 use crate::errors::default_error_handler;
@@ -46,7 +46,13 @@ impl Cli {
         log::set_max_level(logger.max_level());
         log::set_logger(Box::leak(Box::new(RedactingLogger(logger)))).unwrap();
 
-        let result = match cli.command {
+        let result = cli.dispatch(&mut std::io::stderr()).await;
+        ::std::process::exit(exit_code(result, &mut std::io::stderr().lock()))
+    }
+
+    /// Runs the command. `download` reports its own error, on `stderr`.
+    async fn dispatch(self, stderr: &mut dyn Write) -> Result<bool> {
+        match self.command {
             Some(Commands::Run(args)) => {
                 let run_cmd = args.command;
                 match run_cmd {
@@ -194,21 +200,7 @@ impl Cli {
                     },
                 }
             }
-            Some(Commands::Download(args)) => {
-                let interactor = DownloadArtifactsInteractor {};
-                let _ = interactor
-                    .execute(
-                        &args.api_args.base_url,
-                        &args.api_args.api_key,
-                        &args.id,
-                        args.wait,
-                        &args.output,
-                        args.glob,
-                        args.progress_args.no_progress_bars,
-                    )
-                    .await;
-                Ok(true)
-            }
+            Some(Commands::Download(args)) => download(args, stderr).await,
             Some(Commands::Devices(args)) => {
                 let run_cmd = args.command;
                 let interactor = GetDeviceCatalogInteractor {};
@@ -217,7 +209,7 @@ impl Cli {
                         api_args,
                         progress_args,
                     } => {
-                        let _ = interactor
+                        let listed = interactor
                             .execute(
                                 &api_args.base_url,
                                 &api_args.api_key,
@@ -225,6 +217,10 @@ impl Cli {
                                 progress_args.no_progress_bars,
                             )
                             .await;
+                        // Reported like `download`'s, with the exit code as before: 0.
+                        if let Err(error) = listed {
+                            default_error_handler(error.into(), stderr);
+                        }
                     }
                 }
                 Ok(true)
@@ -236,18 +232,40 @@ impl Cli {
                 Ok(true)
             }
             None => Ok(true),
-        };
-
-        match result {
-            Ok(true) => ::std::process::exit(0),
-            Ok(false) => ::std::process::exit(1),
-            Err(error) => {
-                let stderr = std::io::stderr();
-                default_error_handler(error.into(), &mut stderr.lock());
-                ::std::process::exit(1);
-            }
         }
     }
+}
+
+/// Prints the error of a failed command, and returns the command's exit code.
+fn exit_code(result: Result<bool>, stderr: &mut dyn Write) -> i32 {
+    match result {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(error) => {
+            default_error_handler(error.into(), stderr);
+            1
+        }
+    }
+}
+
+/// Runs `download`. Its error is reported on `stderr` like any command's, but `download` still
+/// succeeds: its exit code stays 0.
+async fn download(args: DownloadArgs, stderr: &mut dyn Write) -> Result<bool> {
+    let downloaded = DownloadArtifactsInteractor {}
+        .execute(
+            &args.api_args.base_url,
+            &args.api_args.api_key,
+            &args.id,
+            args.wait,
+            &args.output,
+            args.glob,
+            args.progress_args.no_progress_bars,
+        )
+        .await;
+    if let Err(error) = downloaded {
+        default_error_handler(error.into(), stderr);
+    }
+    Ok(true)
 }
 
 #[allow(clippy::large_enum_variant)]
