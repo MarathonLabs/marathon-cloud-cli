@@ -56,8 +56,8 @@ pub enum PullArgError {
 
 #[derive(Error, Debug)]
 pub enum ArtifactError {
-    #[error("Failed to retrieve artifact list.\nerror = {error}")]
-    ListFailed { error: JoinError },
+    #[error("Failed to retrieve artifact list.\nerror = {error:#}")]
+    ListFailed { error: anyhow::Error },
 
     #[error("Failed to download artifacts.\nerror = {error}")]
     DownloadFailed { error: JoinError },

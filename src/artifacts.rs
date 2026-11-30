@@ -3,7 +3,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use ::futures::{stream, StreamExt, TryStreamExt};
+use ::futures::{
+    stream::{self, FuturesUnordered},
+    StreamExt, TryStreamExt,
+};
 use anyhow::Result;
 use indicatif::ProgressBar;
 use log::debug;
@@ -16,15 +19,7 @@ pub async fn fetch_artifact_list(client: &RapiReqwestClient, id: &str) -> Result
     let mut list: Vec<String> = vec![id.to_owned()];
 
     loop {
-        let stats: Vec<Artifact> = stream::iter(list.clone().into_iter())
-            .map(|dir| {
-                let client = client.clone();
-                tokio::spawn(async move { client.list_artifact(&dir).await.unwrap() })
-            })
-            .buffer_unordered(num_cpus::get())
-            .try_concat()
-            .await
-            .map_err(|error| ArtifactError::ListFailed { error })?;
+        let stats = list_directories(client, &list, num_cpus::get()).await?;
 
         list.clear();
         for f in stats {
@@ -41,6 +36,43 @@ pub async fn fetch_artifact_list(client: &RapiReqwestClient, id: &str) -> Result
     }
 
     Ok(artifacts)
+}
+
+/// Lists `directories`, `concurrency` at a time. Once a listing fails, no more are started, and
+/// those started are awaited before its error is returned: the error is the API's, and no
+/// listing is left running after the call. (A spawned listing that failed panicked.)
+async fn list_directories(
+    client: &RapiReqwestClient,
+    directories: &[String],
+    concurrency: usize,
+) -> Result<Vec<Artifact>, ArtifactError> {
+    let mut directories = directories.iter();
+    let mut listings: FuturesUnordered<_> = directories
+        .by_ref()
+        .take(concurrency)
+        .map(|directory| client.list_artifact(directory))
+        .collect();
+    let mut listed = Vec::new();
+    let mut failure = None;
+    while let Some(listing) = listings.next().await {
+        match listing {
+            Ok(artifacts) => listed.extend(artifacts),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+        if failure.is_none() {
+            listings.extend(
+                directories
+                    .next()
+                    .map(|directory| client.list_artifact(directory)),
+            );
+        }
+    }
+    match failure {
+        Some(error) => Err(ArtifactError::ListFailed { error }),
+        None => Ok(listed),
+    }
 }
 
 pub async fn download_artifacts(
