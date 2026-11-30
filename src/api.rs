@@ -1,15 +1,19 @@
 use std::{
+    borrow::Cow,
     cmp::min,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use flate2::read::GzDecoder;
 use futures::StreamExt;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use reqwest::{Body, Client, StatusCode};
+use reqwest::{
+    header::{HeaderValue, LOCATION},
+    redirect, Body, Client, Response, StatusCode, Url,
+};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::HashMap;
@@ -23,13 +27,26 @@ use crate::{
     errors::{ApiError, EnvArgError, InputError},
     filtering::model::SparseMarathonfile,
     pull::PullFileConfig,
+    secrets,
 };
 
 use tokio_util::io::ReaderStream;
 
+/// The header that carries the API key.
+const API_KEY_HEADER: &str = "X-API-Key";
+
+/// `api_key` as the value of the `X-API-Key` header, marked sensitive as `bearer_auth` marks a
+/// token: hidden from `Debug`, never indexed by HTTP/2 header compression. A key with a character
+/// that a header can't hold, a line end for instance, can't be one the API issued: it goes empty,
+/// which the API refuses as no key.
+fn api_key_header(api_key: &str) -> HeaderValue {
+    let mut value = HeaderValue::from_str(api_key).unwrap_or(HeaderValue::from_static(""));
+    value.set_sensitive(true);
+    value
+}
+
 #[async_trait]
 pub trait RapiClient {
-    async fn get_token(&self) -> Result<String>;
     #[allow(clippy::too_many_arguments)]
     async fn create_run(
         &self,
@@ -71,21 +88,16 @@ pub trait RapiClient {
     ) -> Result<String>;
     async fn get_run(&self, id: &str) -> Result<TestRun>;
 
-    async fn list_artifact(&self, jwt_token: &str, id: &str) -> Result<Vec<Artifact>>;
+    async fn list_artifact(&self, id: &str) -> Result<Vec<Artifact>>;
     async fn download_artifact(
         &self,
-        jwt_token: &str,
         artifact: Artifact,
         base_path: PathBuf,
         run_id: &str,
     ) -> Result<()>;
 
-    async fn get_devices_android(&self, jwt_token: &str) -> Result<Vec<AndroidDevice>>;
-    async fn get_download_config(
-        &self,
-        jwt_token: &str,
-        run_id: &str,
-    ) -> Result<Option<DownloadConfig>>;
+    async fn get_devices_android(&self) -> Result<Vec<AndroidDevice>>;
+    async fn get_download_config(&self, run_id: &str) -> Result<Option<DownloadConfig>>;
 }
 
 #[derive(Clone)]
@@ -97,6 +109,7 @@ pub struct RapiReqwestClient {
 
 impl RapiReqwestClient {
     pub fn new(base_url: &str, api_key: &str) -> RapiReqwestClient {
+        secrets::register_api_key(api_key);
         let non_sanitized = base_url.to_string();
         RapiReqwestClient {
             base_url: non_sanitized
@@ -117,6 +130,9 @@ impl Default for RapiReqwestClient {
             client: Client::builder()
                 .pool_idle_timeout(Some(Duration::from_secs(20)))
                 .pool_max_idle_per_host(16)
+                // A redirect would take the API key in its header to another host: the artifacts'
+                // downloads follow theirs without it, see `followed_to_storage`.
+                .redirect(redirect::Policy::none())
                 .build()
                 .unwrap(),
         }
@@ -125,20 +141,6 @@ impl Default for RapiReqwestClient {
 
 #[async_trait]
 impl RapiClient for RapiReqwestClient {
-    async fn get_token(&self) -> Result<String> {
-        let url = format!("{}/v1/user/jwt", self.base_url);
-        let params = [("api_key", self.api_key.clone())];
-        let url = reqwest::Url::parse_with_params(&url, &params)
-            .map_err(|error| ApiError::InvalidParameters { error })?;
-        let response = self.client.get(url).send().await?;
-        let response = api_error_adapter(response)
-            .await?
-            .json::<GetTokenResponse>()
-            .await
-            .map_err(|error| ApiError::DeserializationFailure { error })?;
-        Ok(response.token)
-    }
-
     async fn create_run(
         &self,
         app: Option<LocalFileReference>,
@@ -178,9 +180,6 @@ impl RapiClient for RapiReqwestClient {
         back_camera: Option<String>,
     ) -> Result<String> {
         let url = format!("{}/v2/run", self.base_url);
-        let params = [("api_key", self.api_key.clone())];
-        let url = reqwest::Url::parse_with_params(&url, &params)
-            .map_err(|error| ApiError::InvalidParameters { error })?;
 
         let mut s3_test_app_path = None;
         if let Some(test_app) = &test_app {
@@ -316,7 +315,13 @@ impl RapiClient for RapiReqwestClient {
             back_camera,
         };
 
-        let response = self.client.post(url).json(&create_request).send().await?;
+        let response = self
+            .client
+            .post(url)
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
+            .json(&create_request)
+            .send()
+            .await?;
         let response = api_error_adapter(response)
             .await?
             .json::<CreateRunResponse>()
@@ -328,11 +333,13 @@ impl RapiClient for RapiReqwestClient {
 
     async fn get_run(&self, id: &str) -> Result<TestRun> {
         let url = format!("{}/v1/run/{}", self.base_url, id);
-        let params = [("api_key", self.api_key.clone())];
-        let url = reqwest::Url::parse_with_params(&url, &params)
-            .map_err(|error| ApiError::InvalidParameters { error })?;
 
-        let response = self.client.get(url).send().await?;
+        let response = self
+            .client
+            .get(url)
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
+            .send()
+            .await?;
         let response = api_error_adapter(response)
             .await?
             .json::<TestRun>()
@@ -341,13 +348,16 @@ impl RapiClient for RapiReqwestClient {
         Ok(response)
     }
 
-    async fn list_artifact(&self, jwt_token: &str, id: &str) -> Result<Vec<Artifact>> {
-        let url = format!("{}/v1/artifact/{}", self.base_url, id);
+    async fn list_artifact(&self, id: &str) -> Result<Vec<Artifact>> {
+        // With a slash after the run's ID, as a directory's ID ends: the API redirects a listing
+        // without, and the client doesn't follow redirects.
+        let slash = if id.ends_with('/') { "" } else { "/" };
+        let url = format!("{}/v1/artifact/{}{}", self.base_url, id, slash);
 
         let response = self
             .client
             .get(url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
         let response = api_error_adapter(response)
@@ -361,7 +371,6 @@ impl RapiClient for RapiReqwestClient {
 
     async fn download_artifact(
         &self,
-        jwt_token: &str,
         artifact: Artifact,
         base_path: PathBuf,
         run_id: &str,
@@ -382,9 +391,10 @@ impl RapiClient for RapiReqwestClient {
         let src = self
             .client
             .get(url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
+        let src = followed_to_storage(&self.client, src, &self.api_key).await?;
 
         let response = api_error_adapter(src).await?;
         let is_gzip = response
@@ -416,13 +426,13 @@ impl RapiClient for RapiReqwestClient {
         Ok(())
     }
 
-    async fn get_devices_android(&self, jwt_token: &str) -> Result<Vec<AndroidDevice>> {
+    async fn get_devices_android(&self) -> Result<Vec<AndroidDevice>> {
         let url = format!("{}/v1/devices/android", self.base_url);
 
         let response = self
             .client
             .get(url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
         let response = api_error_adapter(response)
@@ -434,16 +444,12 @@ impl RapiClient for RapiReqwestClient {
         Ok(response)
     }
 
-    async fn get_download_config(
-        &self,
-        jwt_token: &str,
-        run_id: &str,
-    ) -> Result<Option<DownloadConfig>> {
+    async fn get_download_config(&self, run_id: &str) -> Result<Option<DownloadConfig>> {
         let url = format!("{}/v2/artifact/{}/download-config", self.base_url, run_id);
         let response = self
             .client
             .get(&url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -454,6 +460,13 @@ impl RapiClient for RapiReqwestClient {
             .json::<DownloadConfig>()
             .await
             .map_err(|error| ApiError::DeserializationFailure { error })?;
+        // The storage's temporary credentials, so that whatever quotes them later is redacted.
+        // The access key ID too: not secret alone, but issued to this client only, and redacted
+        // already as the `X-Amz-Credential` of presigned URLs.
+        let credentials = &config.credentials;
+        secrets::register(&credentials.access_key_id);
+        secrets::register(&credentials.secret_access_key);
+        secrets::register(&credentials.session_token);
         Ok(Some(config))
     }
 }
@@ -492,11 +505,13 @@ fn vec_to_hashmap(
 
 async fn api_error_adapter(response: reqwest::Response) -> Result<reqwest::Response> {
     match response.error_for_status_ref() {
-        Ok(_) => Ok(response),
+        Ok(_) if response.status().is_success() => Ok(response),
+        // Neither a success nor an error to reqwest: a redirect, which this client doesn't follow.
+        Ok(_) => Err(redirected(&response).into()),
         Err(error) => {
             //Strip sensitive information
             let error = error.without_url();
-            let body = response.text().await?;
+            let body = response.text().await.map_err(reqwest::Error::without_url)?;
             if let Some(status_code) = error.status() {
                 match status_code {
                     StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -522,6 +537,92 @@ async fn api_error_adapter(response: reqwest::Response) -> Result<reqwest::Respo
             }
         }
     }
+}
+
+/// The error for a redirect from the API: not followed, as the API key in its header would go
+/// along. Its target is shown without its query, fragment and userinfo, which can hold credentials.
+fn redirected(response: &Response) -> ApiError {
+    let location = response.headers().get(LOCATION);
+    let location = location.and_then(|location| location.to_str().ok());
+    let target = location.and_then(|location| response.url().join(location).ok());
+    let location = target.map(|mut target| {
+        target.set_query(None);
+        target.set_fragment(None);
+        let _ = target.set_username("");
+        let _ = target.set_password(None);
+        target.to_string()
+    });
+    ApiError::Redirected { location }
+}
+
+/// `response`, or when it's the API's 302 for the download of an artifact, the response of its
+/// target in the storage, another host, requested without the API key: the only redirect
+/// followed. A target with the API key in it, or a storage answering with another redirect, is
+/// an error.
+async fn followed_to_storage(
+    client: &Client,
+    response: Response,
+    api_key: &str,
+) -> Result<Response> {
+    if response.status() != StatusCode::FOUND {
+        return Ok(response);
+    }
+    let location = response.headers().get(LOCATION);
+    let location = location.and_then(|location| location.to_str().ok());
+    let Some(target) = location.and_then(|location| response.url().join(location).ok()) else {
+        bail!("The API redirected the download of an artifact without saying where to");
+    };
+    if carries_api_key(&target, api_key) {
+        bail!("The API redirected the download of an artifact to a URL with the API key");
+    }
+    let response = client.get(target).send().await?;
+    if response.status().is_redirection() {
+        bail!("The storage answered the download of an artifact with a redirect");
+    }
+    Ok(response)
+}
+
+/// Whether `url` has `api_key` anywhere in it: in its path, the names and values of its query,
+/// its fragment or its userinfo; as is, percent-encoded or form-encoded.
+fn carries_api_key(url: &Url, api_key: &str) -> bool {
+    if api_key.is_empty() {
+        return false;
+    }
+    // The whole URL as is and percent-decoded, and the query's names and values form-decoded,
+    // which also reads a `+` as a space.
+    let whole = [
+        Cow::Borrowed(url.as_str()),
+        Cow::Owned(percent_decoded(url.as_str())),
+    ];
+    let query = url.query_pairs().flat_map(|(name, value)| [name, value]);
+    whole
+        .into_iter()
+        .chain(query)
+        .any(|part| part.contains(api_key))
+}
+
+/// `text` with its `%XX` escapes decoded, read as UTF-8.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let escaped = bytes
+            .get(i + 1..i + 3)
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+        match escaped.filter(|_| byte == b'%') {
+            Some(hex) => {
+                let digit = |digit: u8| (digit as char).to_digit(16).unwrap_or_default() as u8;
+                decoded.push(digit(hex[0]) << 4 | digit(hex[1]));
+                i += 3;
+            }
+            None => {
+                decoded.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn retryable_io_error(error: &std::io::Error) -> bool {
@@ -563,14 +664,16 @@ async fn upload_to_s3(
 
     // Request upload URL
     let url = format!("{}/v2/upload/presigned-url", base_url_with_params);
-    let params = [("api_key", api_key.clone())];
-    let url = reqwest::Url::parse_with_params(&url, &params)
-        .map_err(|error| ApiError::InvalidParameters { error })?;
 
     let request_body = UploadRequest {
         filename: file_name.to_string(),
     };
-    let upload_url_response = client.post(url).json(&request_body).send().await?;
+    let upload_url_response = client
+        .post(url)
+        .header(API_KEY_HEADER, api_key_header(&api_key))
+        .json(&request_body)
+        .send()
+        .await?;
     let upload_url_response = api_error_adapter(upload_url_response)
         .await?
         .json::<UploadUrlResponse>()
@@ -643,7 +746,12 @@ async fn upload_to_s3(
             }
         }
 
-        api_error_adapter(s3_response?).await?;
+        let s3_response = s3_response?;
+        if s3_response.status().is_redirection() {
+            let status_code = s3_response.status();
+            return Err(ApiError::UploadRedirected { status_code }.into());
+        }
+        api_error_adapter(s3_response).await?;
         break;
     }
 
@@ -784,12 +892,6 @@ pub struct TestRun {
     pub error_message: Option<String>,
 }
 
-#[derive(Deserialize)]
-pub struct GetTokenResponse {
-    #[serde(rename = "token")]
-    pub token: String,
-}
-
 #[derive(Deserialize, Clone, Debug)]
 pub struct Artifact {
     #[serde(rename = "id")]
@@ -894,6 +996,291 @@ pub(crate) fn decompress_gz_in_place(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    use tempfile::tempdir;
+
+    use crate::mock_api::{MockApi, Reply};
+
+    const API_KEY: &str = "api-test-key-0123456789";
+    const GET_RUN: &str = "GET /v1/run/run-1";
+    const FINISHED_RUN: &str =
+        r#"{"id":"run-1","state":"passed","completed":"2026-11-28T12:00:00Z"}"#;
+    const DEVICES: &str = "GET /v1/devices/android";
+
+    /// Asserts that no request to `api` had the API key, or an `api_key` parameter, in its URL.
+    fn assert_no_key_in_urls(api: &MockApi) {
+        for request in api.requests() {
+            let target = &request.target;
+            assert!(
+                !target.contains("api_key") && !target.contains(API_KEY),
+                "{target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_carry_the_api_key_in_the_header_only() {
+        let api = MockApi::start([
+            (GET_RUN, Reply::json(200, FINISHED_RUN)),
+            ("GET /v1/artifact/run-1/", Reply::json(200, "[]")),
+            (DEVICES, Reply::json(200, "[]")),
+        ])
+        .await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        client.get_run("run-1").await.unwrap();
+        client.list_artifact("run-1").await.unwrap();
+        client.get_devices_android().await.unwrap();
+        // Unknown to this API, as to an older one: none.
+        assert!(client.get_download_config("run-1").await.unwrap().is_none());
+
+        assert_eq!(
+            api.keyed(API_KEY),
+            [
+                "GET /v1/run/run-1 header",
+                "GET /v1/artifact/run-1/ header",
+                "GET /v1/devices/android header",
+                "GET /v2/artifact/run-1/download-config header",
+            ]
+        );
+        assert_no_key_in_urls(&api);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_is_sent_once_and_a_401_is_the_invalid_token_error() {
+        let api = MockApi::start([(GET_RUN, Reply::json(401, r#"{"error":"Can't authorize"}"#))]);
+        let api = api.await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let error = client.get_run("run-1").await.err().unwrap();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "Invalid authentication token. Did you supply correct API token?\n\
+             error = HTTP status client error (401 Unauthorized)"
+        );
+        assert_eq!(api.keyed(API_KEY), ["GET /v1/run/run-1 header"]);
+        assert_no_key_in_urls(&api);
+
+        let failures = [
+            Reply::json(500, ""),
+            Reply::json(403, r#"{"error":"Forbidden"}"#),
+            Reply::json(404, ""),
+            Reply::Disconnect,
+        ];
+        for failure in failures {
+            let api = MockApi::start([(GET_RUN, failure)]).await;
+            let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+            assert!(client.get_run("run-1").await.is_err());
+
+            assert_eq!(api.keyed(API_KEY), ["GET /v1/run/run-1 header"]);
+        }
+    }
+
+    /// What follows the target in the error for a redirect from the API.
+    const BASE_URL_HINT: &str =
+        "; use the canonical HTTPS base URL (e.g. https://cloud.marathonlabs.io/api)";
+
+    #[tokio::test]
+    async fn no_redirect_is_followed() {
+        let elsewhere = MockApi::start([("GET /elsewhere", Reply::json(200, "[]"))]).await;
+        let redirect = Reply::Redirect(302, format!("{}/elsewhere", elsewhere.base_url));
+        let api = MockApi::start([(DEVICES, redirect)]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let error = client.get_devices_android().await.err().unwrap();
+
+        let target = format!("{}/elsewhere", elsewhere.base_url);
+        let expected = format!("The API answered with a redirect to {target}{BASE_URL_HINT}");
+        assert_eq!(error.to_string(), expected);
+        // The API key in the header would have gone along.
+        assert_eq!(elsewhere.routes(), Vec::<String>::new());
+    }
+
+    /// The error of `get_run` against an API that answers it with `reply`.
+    async fn error_of_get_run(reply: Reply) -> String {
+        let api = MockApi::start([(GET_RUN, reply)]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+        format!("{:#}", client.get_run("run-1").await.err().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_reported_with_its_target_without_query_fragment_or_userinfo() {
+        let target = "https://user:password@cloud.example/api/v1/run/run-1?api_key=k&x=1#top";
+        assert_eq!(
+            error_of_get_run(Reply::Redirect(301, target.to_owned())).await,
+            format!(
+                "The API answered with a redirect to https://cloud.example/api/v1/run/run-1\
+                 {BASE_URL_HINT}"
+            )
+        );
+
+        // A relative target, from the request's URL, and none at all.
+        let relative = error_of_get_run(Reply::Redirect(307, "/api/run-1?x=1".to_owned())).await;
+        let expected_end = format!("/api/run-1{BASE_URL_HINT}");
+        assert!(
+            relative.starts_with("The API answered with a redirect to http://127.0.0.1:")
+                && relative.ends_with(&expected_end),
+            "{relative}"
+        );
+        assert_eq!(
+            error_of_get_run(Reply::json(302, "")).await,
+            format!("The API answered with a redirect{BASE_URL_HINT}")
+        );
+    }
+
+    /// The `run-1/a.txt` artifact.
+    fn artifact() -> Artifact {
+        Artifact {
+            id: "run-1/a.txt".to_owned(),
+            name: "a.txt".to_owned(),
+            is_file: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_download_follows_the_api_s_302_and_no_other_redirect() {
+        let storage = MockApi::start([("GET /results/run-1/a.txt", Reply::json(200, "a"))]).await;
+        let target = format!("{}/results/run-1/a.txt", storage.base_url);
+        let output = tempdir().unwrap();
+        for status in [301, 303, 307, 308] {
+            let redirect = Reply::Redirect(status, target.clone());
+            let api = MockApi::start([("GET /v1/artifact", redirect)]).await;
+            let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+            let downloaded =
+                client.download_artifact(artifact(), output.path().to_owned(), "run-1");
+            let error = downloaded.await.err().unwrap().to_string();
+
+            let expected = format!("The API answered with a redirect to {target}{BASE_URL_HINT}");
+            assert_eq!(error, expected);
+        }
+        assert_eq!(storage.routes(), Vec::<String>::new());
+
+        // A storage redirecting in turn.
+        let elsewhere = MockApi::start([("GET /elsewhere", Reply::json(200, "a"))]).await;
+        let onwards = Reply::Redirect(302, format!("{}/elsewhere", elsewhere.base_url));
+        let storage = MockApi::start([("GET /results/run-1/a.txt", onwards)]).await;
+        let target = format!("{}/results/run-1/a.txt", storage.base_url);
+        let api = MockApi::start([("GET /v1/artifact", Reply::Redirect(302, target))]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let downloaded = client.download_artifact(artifact(), output.path().to_owned(), "run-1");
+        let error = downloaded.await.err().unwrap().to_string();
+
+        assert_eq!(
+            error,
+            "The storage answered the download of an artifact with a redirect"
+        );
+        assert_eq!(elsewhere.routes(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_api_key_is_found_anywhere_in_a_url_in_any_form() {
+        let key = "dlKey0123456789abcdefghij";
+        // `dl` percent-encoded.
+        let encoded = "%64%6CKey0123456789abcdefghij";
+        let urls = [
+            format!("https://storage.example/results/{key}/a.txt"),
+            format!("https://storage.example/results/{encoded}/a.txt"),
+            format!("https://storage.example/a.txt?{key}=1"),
+            format!("https://storage.example/a.txt?x=prefix{key}suffix"),
+            format!("https://storage.example/a.txt?x={encoded}"),
+            format!("https://storage.example/a.txt#{key}"),
+            format!("https://storage.example/a.txt#{encoded}"),
+            format!("https://{key}@storage.example/a.txt"),
+            format!("https://user:{encoded}@storage.example/a.txt"),
+        ];
+        for url in urls {
+            assert!(carries_api_key(&Url::parse(&url).unwrap(), key), "{url}");
+        }
+
+        // Form-encoded, a `+` standing for a space, which only a form's decoding reads so.
+        let form_encoded = Url::parse("https://storage.example/a.txt?x=dl+key%2F0123").unwrap();
+        assert!(carries_api_key(&form_encoded, "dl key/0123"));
+
+        let presigned = "https://storage.example/results/run-1/a.txt?X-Amz-Signature=0f1e";
+        assert!(!carries_api_key(&Url::parse(presigned).unwrap(), key));
+        assert!(!carries_api_key(&Url::parse(presigned).unwrap(), ""));
+    }
+
+    #[tokio::test]
+    async fn the_download_isn_t_redirected_to_a_url_with_the_api_key() {
+        let storage = MockApi::start([]).await;
+        // The API key with its first character percent-encoded, in the path.
+        let encoded = format!("%{:02X}{}", API_KEY.as_bytes()[0], &API_KEY[1..]);
+        let target = format!("{}/results/{encoded}/a.txt", storage.base_url);
+        let api = MockApi::start([("GET /v1/artifact", Reply::Redirect(302, target))]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+        let output = tempdir().unwrap();
+
+        let downloaded = client.download_artifact(artifact(), output.path().to_owned(), "run-1");
+        let error = downloaded.await.err().unwrap().to_string();
+
+        assert_eq!(
+            error,
+            "The API redirected the download of an artifact to a URL with the API key"
+        );
+        assert_eq!(storage.routes(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_artifact_is_downloaded_from_where_the_api_redirects_without_the_api_key() {
+        let storage = MockApi::start([("GET /results/run-1/a.txt", Reply::json(200, "a"))]).await;
+        let target = format!(
+            "{}/results/run-1/a.txt?X-Amz-Signature=0f1e",
+            storage.base_url
+        );
+        let api = MockApi::start([("GET /v1/artifact", Reply::Redirect(302, target))]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+        let artifact = Artifact {
+            id: "run-1/a.txt".to_owned(),
+            name: "a.txt".to_owned(),
+            is_file: true,
+        };
+        let output = tempdir().unwrap();
+
+        let downloaded = client.download_artifact(artifact, output.path().to_owned(), "run-1");
+        downloaded.await.unwrap();
+
+        let content = std::fs::read_to_string(output.path().join("a.txt")).unwrap();
+        assert_eq!(content, "a");
+        assert_eq!(api.keyed(API_KEY), ["GET /v1/artifact header"]);
+        assert_eq!(storage.keyed(API_KEY), ["GET /results/run-1/a.txt none"]);
+        assert_no_key_in_urls(&api);
+        assert_no_key_in_urls(&storage);
+    }
+
+    #[tokio::test]
+    async fn the_artifacts_of_a_run_are_listed_with_a_slash_after_its_id() {
+        let directory = r#"[{"id":"run-1/logs/","name":"logs","is_file":false}]"#;
+        let api = MockApi::start([
+            ("GET /v1/artifact/run-1/", Reply::json(200, directory)),
+            ("GET /v1/artifact/run-1/logs/", Reply::json(200, "[]")),
+        ])
+        .await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let listed = client.list_artifact("run-1").await.unwrap();
+        client.list_artifact(&listed[0].id).await.unwrap();
+
+        assert_eq!(
+            api.routes(),
+            ["GET /v1/artifact/run-1/", "GET /v1/artifact/run-1/logs/"]
+        );
+    }
+
+    #[test]
+    fn the_api_key_header_is_sensitive_and_empty_for_a_key_it_cant_hold() {
+        let header = api_key_header(API_KEY);
+        assert_eq!(header, API_KEY);
+        assert!(header.is_sensitive());
+
+        let header = api_key_header("api-test-key\r\n");
+        assert_eq!(header, "");
+        assert!(header.is_sensitive());
+    }
 
     #[test]
     fn test_vec_to_hashmap_valid_input() {

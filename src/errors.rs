@@ -6,6 +6,8 @@ use thiserror::Error;
 use tokio::{io, task::JoinError};
 use url::ParseError;
 
+use crate::secrets::redact;
+
 #[derive(Error, Debug)]
 pub enum ApiError {
     #[error("Invalid parameters for url")]
@@ -24,6 +26,14 @@ pub enum ApiError {
     GenericInvalidAuthenticationToken { error: ReqwestError },
     #[error("Invalid authentication token\ncode= {code}, message = {message}")]
     InvalidAuthenticationToken { code: String, message: String },
+    #[error(
+        "The API answered with a redirect{}; use the canonical HTTPS base URL \
+         (e.g. https://cloud.marathonlabs.io/api)",
+        .location.as_ref().map(|location| format!(" to {location}")).unwrap_or_default()
+    )]
+    Redirected { location: Option<String> },
+    #[error("Failed to upload a file: the storage answered with a redirect ({status_code})")]
+    UploadRedirected { status_code: StatusCode },
 }
 
 #[derive(Error, Debug, PartialEq)]
@@ -48,8 +58,8 @@ pub enum PullArgError {
 
 #[derive(Error, Debug)]
 pub enum ArtifactError {
-    #[error("Failed to retrieve artifact list.\nerror = {error}")]
-    ListFailed { error: JoinError },
+    #[error("Failed to retrieve artifact list.\nerror = {error:#}")]
+    ListFailed { error: anyhow::Error },
 
     #[error("Failed to download artifacts.\nerror = {error}")]
     DownloadFailed { error: JoinError },
@@ -117,16 +127,44 @@ pub enum FilteringConfigurationError {
 }
 
 //Dumps the error to output recursively by looking at the source()
+//Every message is redacted: errors can quote responses, which can echo credentials.
 pub fn default_error_handler(
     error: Box<dyn std::error::Error + Send + 'static>,
     output: &mut dyn Write,
 ) {
     let red = Style::new().red();
-    _ = writeln!(output, "error: {}", red.apply_to(&error));
+    let message = error.to_string();
+    _ = writeln!(output, "error: {}", red.apply_to(redact(&message)));
 
     let mut error: &dyn std::error::Error = error.as_ref();
     while let Some(source) = error.source() {
-        _ = writeln!(output, "caused by: {}", red.apply_to(source));
+        let message = source.to_string();
+        _ = writeln!(output, "caused by: {}", red.apply_to(redact(&message)));
         error = source;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::{register, REDACTED};
+
+    #[test]
+    fn default_error_handler_redacts_the_error_and_its_causes() {
+        register("handler-test-secret-42");
+        let jwt = "eyJhbGciOiJub25lIn0.eyJ0ZXN0IjoiaGFuZGxlciJ9.";
+        let error = anyhow::anyhow!("the server said handler-test-secret-42")
+            .context(format!("request with {jwt} failed"));
+        let mut output = Vec::new();
+
+        default_error_handler(error.into(), &mut output);
+
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(
+            console::strip_ansi_codes(&output),
+            format!(
+                "error: request with {REDACTED} failed\ncaused by: the server said {REDACTED}\n"
+            )
+        );
     }
 }

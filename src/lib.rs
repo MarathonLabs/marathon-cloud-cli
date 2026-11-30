@@ -9,5 +9,8 @@ mod filtering;
 mod formatter;
 pub mod hash;
 mod interactor;
+#[cfg(test)]
+mod mock_api;
 mod progress;
 mod pull;
+mod secrets;

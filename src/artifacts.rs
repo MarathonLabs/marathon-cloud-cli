@@ -3,7 +3,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use ::futures::{stream, StreamExt, TryStreamExt};
+use ::futures::{
+    stream::{self, FuturesUnordered},
+    StreamExt, TryStreamExt,
+};
 use anyhow::Result;
 use indicatif::ProgressBar;
 use log::debug;
@@ -11,25 +14,12 @@ use log::debug;
 use crate::api::{Artifact, RapiClient, RapiReqwestClient};
 use crate::errors::ArtifactError;
 
-pub async fn fetch_artifact_list(
-    client: &RapiReqwestClient,
-    id: &str,
-    token: &str,
-) -> Result<Vec<Artifact>> {
+pub async fn fetch_artifact_list(client: &RapiReqwestClient, id: &str) -> Result<Vec<Artifact>> {
     let mut artifacts: Vec<Artifact> = Vec::new();
     let mut list: Vec<String> = vec![id.to_owned()];
 
     loop {
-        let stats: Vec<Artifact> = stream::iter(list.clone().into_iter())
-            .map(|dir| {
-                let client = client.clone();
-                let token = token.to_owned();
-                tokio::spawn(async move { client.list_artifact(&token, &dir).await.unwrap() })
-            })
-            .buffer_unordered(num_cpus::get())
-            .try_concat()
-            .await
-            .map_err(|error| ArtifactError::ListFailed { error })?;
+        let stats = list_directories(client, &list, num_cpus::get()).await?;
 
         list.clear();
         for f in stats {
@@ -48,12 +38,48 @@ pub async fn fetch_artifact_list(
     Ok(artifacts)
 }
 
+/// Lists `directories`, `concurrency` at a time. Once a listing fails, no more are started, and
+/// those started are awaited before its error is returned: the error is the API's, and no
+/// listing is left running after the call. (A spawned listing that failed panicked.)
+async fn list_directories(
+    client: &RapiReqwestClient,
+    directories: &[String],
+    concurrency: usize,
+) -> Result<Vec<Artifact>, ArtifactError> {
+    let mut directories = directories.iter();
+    let mut listings: FuturesUnordered<_> = directories
+        .by_ref()
+        .take(concurrency)
+        .map(|directory| client.list_artifact(directory))
+        .collect();
+    let mut listed = Vec::new();
+    let mut failure = None;
+    while let Some(listing) = listings.next().await {
+        match listing {
+            Ok(artifacts) => listed.extend(artifacts),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+        if failure.is_none() {
+            listings.extend(
+                directories
+                    .next()
+                    .map(|directory| client.list_artifact(directory)),
+            );
+        }
+    }
+    match failure {
+        Some(error) => Err(ArtifactError::ListFailed { error }),
+        None => Ok(listed),
+    }
+}
+
 pub async fn download_artifacts(
     client: &RapiReqwestClient,
     run_id: &str,
     artifacts: Vec<Artifact>,
     path: &Path,
-    token: &str,
     no_progress_bar: bool,
 ) -> Result<()> {
     debug!("Downloading {} artifacts:", artifacts.len());
@@ -68,14 +94,13 @@ pub async fn download_artifacts(
     stream::iter(artifacts.into_iter())
         .map(|artifact| {
             let client = client.clone();
-            let token = token.to_owned();
             let base_path = path.to_owned();
             let run_id = run_id.to_owned().clone();
             let progress_bar = progress_bar.clone();
             tokio::spawn(async move {
                 for _try in 1..=3 {
                     let download_result = &client
-                        .download_artifact(&token, artifact.clone(), base_path.clone(), &run_id)
+                        .download_artifact(artifact.clone(), base_path.clone(), &run_id)
                         .await;
                     match download_result {
                         Ok(_) => {
@@ -184,7 +209,10 @@ mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use std::path::Path;
+    use std::time::Duration;
     use tempfile::tempdir;
+
+    use crate::mock_api::{MockApi, Reply};
 
     fn read_fixture(fixture_name: &str) -> String {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -266,5 +294,27 @@ mod tests {
         let result_json_value: Value = serde_json::from_str(&content).unwrap();
 
         assert_eq!(result_json_value, expected_json_value);
+    }
+
+    #[tokio::test]
+    async fn once_a_listing_failed_no_other_starts_and_those_started_finish_first() {
+        const BROKEN: &str = "GET /v1/artifact/run-1/broken/";
+        const SLOW: &str = "GET /v1/artifact/run-1/slow/";
+        let slow = Reply::json(200, "[]").after(Duration::from_millis(300));
+        let api = MockApi::start([
+            (BROKEN, Reply::json(500, "")),
+            (SLOW, slow),
+            ("GET /v1/artifact/run-1/queued/", Reply::json(200, "[]")),
+        ])
+        .await;
+        let client = RapiReqwestClient::new(&api.base_url, "api-key");
+        let directories = ["run-1/broken/", "run-1/slow/", "run-1/queued/"].map(String::from);
+
+        // Two at a time: `queued` waits until `broken` or `slow` has finished.
+        let listed = list_directories(&client, &directories, 2).await;
+
+        assert!(matches!(listed, Err(ArtifactError::ListFailed { .. })));
+        // `slow` was answered before the error was returned, and `queued` never asked for.
+        assert_eq!(api.routes(), [BROKEN, SLOW]);
     }
 }
