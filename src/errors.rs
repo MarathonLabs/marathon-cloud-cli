@@ -143,3 +143,28 @@ pub fn default_error_handler(
         error = source;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::{register, REDACTED};
+
+    #[test]
+    fn default_error_handler_redacts_the_error_and_its_causes() {
+        register("handler-test-secret-42");
+        let jwt = "eyJhbGciOiJub25lIn0.eyJ0ZXN0IjoiaGFuZGxlciJ9.";
+        let error = anyhow::anyhow!("the server said handler-test-secret-42")
+            .context(format!("request with {jwt} failed"));
+        let mut output = Vec::new();
+
+        default_error_handler(error.into(), &mut output);
+
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(
+            console::strip_ansi_codes(&output),
+            format!(
+                "error: request with {REDACTED} failed\ncaused by: the server said {REDACTED}\n"
+            )
+        );
+    }
+}

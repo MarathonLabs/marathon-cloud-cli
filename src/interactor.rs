@@ -413,3 +413,186 @@ impl GetDeviceCatalogInteractor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::mock_api::{MockApi, Reply};
+
+    const API_KEY: &str = "flow-test-key-0123456789";
+    const FINISHED_RUN: &str = r#"{"id":"run-1","state":"passed","passed":1,"failed":0,"ignored":0,
+        "completed":"2026-11-28T12:00:00Z","total_run_time":60.0,"error_message":null}"#;
+
+    /// The storage of the run's artifact and of the uploads.
+    async fn storage() -> MockApi {
+        MockApi::start([
+            ("GET /results/run-1/a.txt", Reply::json(200, "a")),
+            ("PUT /upload", Reply::json(200, "")),
+        ])
+        .await
+    }
+
+    /// The API, for a run that finishes with one artifact, whose download it redirects to
+    /// `storage`, without a download config.
+    async fn api(storage: &MockApi) -> MockApi {
+        let upload_url = format!(
+            r#"{{"file_path":"uploads/app.apk","url":"{}/upload"}}"#,
+            storage.base_url
+        );
+        let listing = r#"[{"id":"run-1/a.txt","name":"a.txt","is_file":true}]"#;
+        let artifact = format!("{}/results/run-1/a.txt", storage.base_url);
+        let routes = [
+            (
+                "POST /v2/upload/presigned-url",
+                Reply::json(200, &upload_url),
+            ),
+            (
+                "POST /v2/run",
+                Reply::json(200, r#"{"run_id":"run-1","status":"queued"}"#),
+            ),
+            ("GET /v1/run/run-1", Reply::json(200, FINISHED_RUN)),
+            ("GET /v1/devices/android", Reply::json(200, "[]")),
+            ("GET /v1/artifact/run-1/", Reply::json(200, listing)),
+            ("GET /v1/artifact", Reply::Redirect(302, artifact)),
+        ];
+        MockApi::start(routes).await
+    }
+
+    /// `marathon-cloud devices android`, `download --id run-1` and `run android --output`,
+    /// uploading `app.apk`, each against its own `api`; the requests each made, with where they
+    /// carried the API key, then those to the storage.
+    async fn commands() -> [Vec<String>; 4] {
+        let storage = storage().await;
+        let output = tempdir().unwrap();
+        let apk = output.path().join("app.apk");
+        std::fs::write(&apk, "apk").unwrap();
+
+        let devices = api(&storage).await;
+        GetDeviceCatalogInteractor {}
+            .execute(&devices.base_url, API_KEY, &Platform::Android, true)
+            .await
+            .unwrap();
+        let download = api(&storage).await;
+        DownloadArtifactsInteractor {}
+            .execute(
+                &download.base_url,
+                API_KEY,
+                "run-1",
+                true,
+                &output.path().join("download"),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let run = api(&storage).await;
+        let application = LocalFileReference {
+            path: apk,
+            md5: "md5".to_owned(),
+        };
+        let passed = TriggerTestRunInteractor {}
+            .execute(
+                &run.base_url,
+                API_KEY,
+                None,
+                None,
+                None,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                &Some(output.path().join("run")),
+                Some(application),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "Android".to_owned(),
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                StandardFormatter::new(6),
+            )
+            .await
+            .unwrap();
+        assert!(passed);
+        for downloaded in ["download/a.txt", "run/a.txt"] {
+            let content = std::fs::read_to_string(output.path().join(downloaded)).unwrap();
+            assert_eq!(content, "a");
+        }
+
+        // No session: no exchange for a JWT, no logout, no JWT. And no API key in a URL.
+        for api in [&devices, &download, &run, &storage] {
+            for request in api.requests() {
+                assert!(!request.route.contains("/v1/user/"), "{}", request.route);
+                assert_eq!(request.authorization, None, "{}", request.route);
+                let target = &request.target;
+                assert!(
+                    !target.contains("api_key") && !target.contains(API_KEY),
+                    "{target}"
+                );
+            }
+        }
+        [&devices, &download, &run, &storage].map(|api| api.keyed(API_KEY))
+    }
+
+    #[tokio::test]
+    async fn every_request_to_the_api_carries_the_api_key_in_the_header() {
+        let [devices, download, run, storage] = commands().await;
+
+        assert_eq!(devices, ["GET /v1/devices/android header"]);
+        assert_eq!(
+            download,
+            [
+                "GET /v1/run/run-1 header",
+                "GET /v2/artifact/run-1/download-config header",
+                "GET /v1/artifact/run-1/ header",
+                "GET /v1/artifact header",
+            ]
+        );
+        assert_eq!(
+            run,
+            [
+                "POST /v2/upload/presigned-url header",
+                "POST /v2/run header",
+                "GET /v1/run/run-1 header",
+                "GET /v2/artifact/run-1/download-config header",
+                "GET /v1/artifact/run-1/ header",
+                "GET /v1/artifact header",
+            ]
+        );
+        // The storage gets the presigned URLs and the API's redirects: never the API key.
+        assert_eq!(
+            storage,
+            [
+                "GET /results/run-1/a.txt none",
+                "PUT /upload none",
+                "GET /results/run-1/a.txt none",
+            ]
+        );
+    }
+}

@@ -794,3 +794,475 @@ enum MaestroRunCommands {
         flow: Vec<String>,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::{
+        mock_api::{MockApi, Reply},
+        secrets::REDACTED,
+    };
+
+    const FINISHED_RUN: &str =
+        r#"{"id":"run-1","state":"passed","completed":"2026-11-28T12:00:00Z"}"#;
+    /// An API key with characters that a URL's query encodes.
+    const API_KEY: &str = "mc-test-key/0123+4567=89abcdef";
+    /// The same, URL-encoded, as an echo of a URL can quote it.
+    const API_KEY_ENCODED: &str = "mc-test-key%2F0123%2B4567%3D89abcdef";
+    /// Shaped like a JWT, but never obtained.
+    const SOME_JWT: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJlY2hvIn0.";
+
+    /// Runs `marathon-cloud` with `args` as `main` does, without exiting; returns the exit code
+    /// and what it printed on stderr.
+    async fn marathon_cloud(args: &[&str]) -> (i32, String) {
+        let cli = Cli::try_parse_from(["marathon-cloud"].iter().chain(args)).unwrap();
+        let mut stderr = Vec::new();
+        let result = cli.dispatch(&mut stderr).await;
+        let code = exit_code(result, &mut stderr);
+        let stderr = String::from_utf8(stderr).unwrap();
+        (code, console::strip_ansi_codes(&stderr).into_owned())
+    }
+
+    /// `marathon-cloud download --id run-1` against `api`, with `api_key`.
+    async fn download_from(api: &MockApi, api_key: &str) -> (i32, String) {
+        let output = tempdir().unwrap();
+        marathon_cloud(&[
+            "download",
+            "--id",
+            "run-1",
+            "--output",
+            output.path().to_str().unwrap(),
+            "--api-key",
+            api_key,
+            "--base-url",
+            &api.base_url,
+            "--no-progress-bars",
+        ])
+        .await
+    }
+
+    /// A server whose `run-1` has finished and whose artifact listing answers `listing`.
+    async fn api_listing_artifacts(listing: Reply) -> MockApi {
+        MockApi::start([
+            ("GET /v1/run/run-1", Reply::json(200, FINISHED_RUN)),
+            ("GET /v1/artifact/run-1/", listing),
+        ])
+        .await
+    }
+
+    #[tokio::test]
+    async fn download_reports_its_error_on_stderr_and_still_succeeds() {
+        let api = api_listing_artifacts(Reply::json(500, "")).await;
+
+        let (code, stderr) = download_from(&api, "api-key").await;
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            stderr,
+            "error: Failed to retrieve artifact list.\n\
+             error = API request failed\n\
+             status_code = 500 Internal Server Error, \
+             error = HTTP status server error (500 Internal Server Error), body = \n"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_errors_leave_the_api_key_out() {
+        let finished = ("GET /v1/run/run-1", Reply::json(200, FINISHED_RUN));
+        let config = "GET /v2/artifact/run-1/download-config";
+        // Failing after the request was sent (an empty 204 is how the API answers a run it
+        // doesn't know) or while sending it.
+        let failures = [
+            vec![("GET /v1/run/run-1", Reply::no_content())],
+            vec![("GET /v1/run/run-1", Reply::Disconnect)],
+            vec![finished.clone(), (config, Reply::json(200, "{}"))],
+            vec![finished.clone(), (config, Reply::Disconnect)],
+        ];
+        for routes in failures {
+            let api = MockApi::start(routes).await;
+
+            let (code, stderr) = download_from(&api, "api-key").await;
+
+            assert_eq!(code, 0);
+            assert!(stderr.starts_with("error: "), "{stderr}");
+            assert!(!stderr.contains("api-key"), "{stderr}");
+            // Left out of the message, rather than redacted from it.
+            assert!(!stderr.contains(REDACTED), "{stderr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_prints_nothing_on_stderr_when_it_succeeds() {
+        let api = api_listing_artifacts(Reply::json(200, "[]")).await;
+
+        let (code, stderr) = download_from(&api, "api-key").await;
+
+        assert_eq!(code, 0);
+        assert_eq!(stderr, "");
+    }
+
+    /// A 500 whose body echoes `secrets`.
+    fn echoing(secrets: &[&str]) -> Reply {
+        let body = format!(r#"{{"error":"failed","echo":"{}"}}"#, secrets.join(" "));
+        Reply::json(500, &body)
+    }
+
+    fn assert_redacted(case: &str, stderr: &str, secrets: &[&str]) {
+        assert!(stderr.starts_with("error: "), "{case}: {stderr}");
+        assert!(stderr.contains(REDACTED), "{case}: {stderr}");
+        for secret in secrets {
+            assert!(!stderr.contains(secret), "{case}: {secret} in {stderr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_redacts_credentials_that_responses_echo() {
+        let echoed = [API_KEY, API_KEY_ENCODED, SOME_JWT];
+        let run = ("GET /v1/run/run-1", Reply::json(200, FINISHED_RUN));
+        let unauthorized = Reply::json(
+            401,
+            &format!(r#"{{"code":"UNAUTHORIZED","message":"unknown {API_KEY} ({SOME_JWT})"}}"#),
+        );
+        type Routes = Vec<(&'static str, Reply)>;
+        let cases: [(&str, Routes, &[&str]); 4] = [
+            (
+                "get_run",
+                vec![("GET /v1/run/run-1", echoing(&echoed))],
+                &echoed,
+            ),
+            (
+                "get_run, authentication error",
+                vec![("GET /v1/run/run-1", unauthorized)],
+                &[API_KEY, SOME_JWT],
+            ),
+            (
+                "download-config",
+                vec![
+                    run.clone(),
+                    ("GET /v2/artifact/run-1/download-config", echoing(&echoed)),
+                ],
+                &echoed,
+            ),
+            (
+                "artifact listing",
+                vec![run.clone(), ("GET /v1/artifact/run-1/", echoing(&echoed))],
+                &echoed,
+            ),
+        ];
+        for (case, routes, echoed) in cases {
+            let api = MockApi::start(routes).await;
+
+            let (code, stderr) = download_from(&api, API_KEY).await;
+
+            assert_eq!(code, 0, "{case}");
+            assert_redacted(case, &stderr, echoed);
+        }
+    }
+
+    #[tokio::test]
+    async fn download_logs_credentials_redacted() {
+        let logs = crate::mock_api::logs();
+        // In the paths this test makes the server send, so in each line it logs about them, and in
+        // no other test's lines.
+        let marker = "run-1/logged-3f9b";
+        // Nothing for a URL's path to encode, so that the storage's URL holds it as is.
+        let api_key = "loggedTestKey0123456789abcdefghijk";
+        let run = ("GET /v1/run/run-1", Reply::json(200, FINISHED_RUN));
+
+        // Legacy: the artifacts' IDs, logged with every failed download, hold credentials.
+        let listing = format!(
+            r#"[{{"id":"{marker}/{api_key}.json","name":"a","is_file":true}},
+                {{"id":"{marker}/{SOME_JWT}.json","name":"b","is_file":true}}]"#
+        );
+        let api = MockApi::start([
+            run.clone(),
+            ("GET /v1/artifact/run-1/", Reply::json(200, &listing)),
+        ])
+        .await;
+        let (code, stderr) = download_from(&api, api_key).await;
+        assert_eq!((code, stderr.as_str()), (0, ""));
+
+        // V2: the storage prefix holds the key, and the storage closes the connection, so
+        // rust-s3 logs a warning with the URL of the manifest each time it tries to fetch it.
+        let manifest = format!("GET /artifacts/{marker}/{api_key}/manifest.json");
+        let storage = MockApi::start([(&*manifest.leak(), Reply::Disconnect)]).await;
+        let download_config = format!(
+            r#"{{"credentials":{{"access_key_id":"AKIATEST","secret_access_key":"test-secret",
+                "session_token":"test-session","expiration":"2026-12-01T00:00:00Z"}},
+                "bucket":"artifacts","endpoint":"{}","region":"auto",
+                "prefix":"{marker}/{api_key}/"}}"#,
+            storage.base_url
+        );
+        let api = MockApi::start([
+            run,
+            (
+                "GET /v2/artifact/run-1/download-config",
+                Reply::json(200, &download_config),
+            ),
+        ])
+        .await;
+        let (code, stderr) = download_from(&api, api_key).await;
+        assert_eq!(code, 0);
+        assert_redacted("manifest", &stderr, &[api_key]);
+
+        let logged: Vec<String> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains(marker))
+            .collect();
+        let legacy = format!("DEBUG marathon_cloud::artifacts: {marker}/{REDACTED}.json");
+        let retried = format!("Error fetching {marker}/{REDACTED}.json, retrying");
+        let manifest_url = format!("/artifacts/{marker}/{REDACTED}/manifest.json");
+        assert!(logged.contains(&legacy), "{logged:#?}");
+        assert!(
+            logged.iter().any(|line| line.ends_with(&retried)),
+            "{logged:#?}"
+        );
+        assert!(
+            logged.iter().any(|line| line.starts_with("WARN s3::")
+                && line.contains("Retrying")
+                && line.contains(&manifest_url)),
+            "{logged:#?}"
+        );
+        for line in &logged {
+            assert!(line.contains(REDACTED), "{line}");
+            for secret in [api_key, SOME_JWT] {
+                assert!(!line.contains(secret), "{secret} in {line}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn download_redacts_the_storage_credentials_that_the_storage_echoes() {
+        let (access_key_id, secret_access_key, session_token) = (
+            "R2KEYID7c41d9e2b8a3f5",
+            "r2-secret-0f6b3e9a5d1c",
+            "r2-session-8d2a7f4c1e9b",
+        );
+        // An error answer to the request for the manifest that quotes them. rust-s3 hands any
+        // answer back, and the error about parsing it quotes a string where a number should be.
+        let echo =
+            format!(r#"{{"version":"{access_key_id} {secret_access_key} {session_token}"}}"#);
+        let manifest = (
+            "GET /artifacts/run-1/manifest.json",
+            Reply::json(403, &echo),
+        );
+        let storage = MockApi::start([manifest]).await;
+        let download_config = format!(
+            r#"{{"credentials":{{"access_key_id":"{access_key_id}",
+                "secret_access_key":"{secret_access_key}","session_token":"{session_token}",
+                "expiration":"2026-12-01T00:00:00Z"}},
+                "bucket":"artifacts","endpoint":"{}","region":"auto","prefix":"run-1/"}}"#,
+            storage.base_url
+        );
+        let api = MockApi::start([
+            ("GET /v1/run/run-1", Reply::json(200, FINISHED_RUN)),
+            (
+                "GET /v2/artifact/run-1/download-config",
+                Reply::json(200, &download_config),
+            ),
+        ])
+        .await;
+
+        let (code, stderr) = download_from(&api, API_KEY).await;
+
+        assert_eq!(code, 0);
+        let quoted = r#"invalid type: string "<redacted> <redacted> <redacted>""#;
+        assert!(stderr.contains(quoted), "{stderr}");
+        let credentials = [access_key_id, secret_access_key, session_token];
+        assert_redacted("storage error", &stderr, &credentials);
+    }
+
+    #[tokio::test]
+    async fn download_cuts_a_long_error_and_redacts_a_run_of_credentials_once() {
+        // About a mebibyte: the API key over and over, then other text.
+        let echo = format!("{}{}", API_KEY.repeat(1 << 14), "x".repeat(1 << 19));
+        let body = format!(r#"{{"echo":"{echo}"}}"#);
+        let api = MockApi::start([("GET /v1/run/run-1", Reply::json(500, &body))]).await;
+
+        let (code, stderr) = download_from(&api, API_KEY).await;
+
+        assert_eq!(code, 0);
+        assert!(stderr.len() < 10 * 1024, "{} bytes", stderr.len());
+        assert_eq!(stderr.matches(REDACTED).count(), 1, "{stderr}");
+        assert!(
+            stderr.contains(r#"body = {"echo":"<redacted>xxx"#),
+            "{stderr}"
+        );
+        assert!(stderr.ends_with("x… (truncated)\n"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn download_redacts_an_api_key_however_short() {
+        // With a character that random names, such as those of temporary directories, lack: the
+        // key is redacted in every test from now on.
+        let api_key = "q~7";
+        let api = MockApi::start([("GET /v1/run/run-1", echoing(&[api_key]))]).await;
+
+        let (code, stderr) = download_from(&api, api_key).await;
+
+        assert_eq!(code, 0);
+        assert_redacted("short API key", &stderr, &[api_key]);
+    }
+
+    #[tokio::test]
+    async fn download_with_an_empty_api_key_reports_its_error_unaltered() {
+        let api = MockApi::start([(
+            "GET /v1/run/run-1",
+            Reply::json(401, r#"{"error":"Can't authorize"}"#),
+        )])
+        .await;
+
+        let (code, stderr) = download_from(&api, "").await;
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            stderr,
+            "error: Invalid authentication token. Did you supply correct API token?\n\
+             error = HTTP status client error (401 Unauthorized)\n"
+        );
+    }
+
+    /// `marathon-cloud run android --wait false` against `api`, uploading two small APKs.
+    async fn run_android(api: &MockApi) -> (i32, String) {
+        let apks = tempdir().unwrap();
+        let (app, test) = (apks.path().join("app.apk"), apks.path().join("test.apk"));
+        std::fs::write(&app, "app").unwrap();
+        std::fs::write(&test, "test").unwrap();
+        marathon_cloud(&[
+            "run",
+            "android",
+            "--application",
+            app.to_str().unwrap(),
+            "--test-application",
+            test.to_str().unwrap(),
+            "--api-key",
+            API_KEY,
+            "--base-url",
+            &api.base_url,
+            "--no-progress-bars",
+            "--wait",
+            "false",
+        ])
+        .await
+    }
+
+    /// The API's answer to a request for an upload URL: `url`, on `storage`.
+    fn upload_url(storage: &MockApi, url: &str) -> Reply {
+        let body = format!(
+            r#"{{"file_path":"uploads/app.apk","url":"{}{url}"}}"#,
+            storage.base_url
+        );
+        Reply::json(200, &body)
+    }
+
+    #[tokio::test]
+    async fn run_reports_a_refused_api_key_after_one_request() {
+        let storage = MockApi::start([("PUT /upload", Reply::json(200, ""))]).await;
+        let refused = Reply::json(401, r#"{"error":"Can't authorize"}"#);
+        let api = MockApi::start([("POST /v2/upload/presigned-url", refused)]).await;
+
+        let (code, stderr) = run_android(&api).await;
+
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr,
+            "error: Invalid authentication token. Did you supply correct API token?\n\
+             error = HTTP status client error (401 Unauthorized)\n"
+        );
+        assert_eq!(api.keyed(API_KEY), ["POST /v2/upload/presigned-url header"]);
+        assert_eq!(storage.routes(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn run_reports_a_redirected_upload_as_a_failed_upload() {
+        let redirect = Reply::Redirect(307, "https://elsewhere.example/upload".to_owned());
+        let storage = MockApi::start([("PUT /upload", redirect)]).await;
+        let api = MockApi::start([(
+            "POST /v2/upload/presigned-url",
+            upload_url(&storage, "/upload"),
+        )])
+        .await;
+
+        let (code, stderr) = run_android(&api).await;
+
+        assert_eq!(code, 1);
+        assert_eq!(
+            stderr,
+            "error: Failed to upload a file: the storage answered with a redirect \
+             (307 Temporary Redirect)\n"
+        );
+        // No other upload, and no run.
+        assert_eq!(api.keyed(API_KEY), ["POST /v2/upload/presigned-url header"]);
+    }
+
+    #[tokio::test]
+    async fn devices_reports_its_error_on_stderr_and_still_succeeds() {
+        // As an `http://` base URL redirected to `https://` would be.
+        let target = "https://cloud.example/api/v1/devices/android?api_key=k";
+        let redirect = Reply::Redirect(301, target.to_owned());
+        let api = MockApi::start([("GET /v1/devices/android", redirect)]).await;
+
+        let (code, stderr) = marathon_cloud(&[
+            "devices",
+            "android",
+            "--api-key",
+            API_KEY,
+            "--base-url",
+            &api.base_url,
+            "--no-progress-bars",
+        ])
+        .await;
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            stderr,
+            "error: The API answered with a redirect to https://cloud.example/api/v1/devices/android\
+             ; use the canonical HTTPS base URL (e.g. https://cloud.marathonlabs.io/api)\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_redacts_credentials_that_create_run_echoes() {
+        let echoed = [API_KEY, API_KEY_ENCODED, SOME_JWT];
+        let storage = MockApi::start([("PUT /upload", Reply::json(200, ""))]).await;
+        let api = MockApi::start([
+            (
+                "POST /v2/upload/presigned-url",
+                upload_url(&storage, "/upload"),
+            ),
+            ("POST /v2/run", echoing(&echoed)),
+        ])
+        .await;
+
+        let (code, stderr) = run_android(&api).await;
+
+        assert_eq!(code, 1);
+        assert_redacted("create_run", &stderr, &echoed);
+    }
+
+    #[tokio::test]
+    async fn run_redacts_the_signature_of_a_presigned_upload_url() {
+        let credential = "AKIATEST%2F20261130%2Fauto%2Fs3%2Faws4_request";
+        let signature = "8f1c0e9d2b7a6c5d4e3f";
+        let presigned = format!(
+            "/upload?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={credential}\
+             &X-Amz-SignedHeaders=host&X-Amz-Signature={signature}"
+        );
+        // The upload fails while sending, so the error quotes the presigned URL.
+        let storage = MockApi::start([("PUT /upload", Reply::Disconnect)]).await;
+        let api = MockApi::start([(
+            "POST /v2/upload/presigned-url",
+            upload_url(&storage, &presigned),
+        )])
+        .await;
+
+        let (code, stderr) = run_android(&api).await;
+
+        assert_eq!(code, 1);
+        assert_redacted("presigned upload", &stderr, &[credential, signature]);
+        assert!(stderr.contains("X-Amz-Signature=<redacted>"), "{stderr}");
+    }
+}

@@ -209,7 +209,10 @@ mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use std::path::Path;
+    use std::time::Duration;
     use tempfile::tempdir;
+
+    use crate::mock_api::{MockApi, Reply};
 
     fn read_fixture(fixture_name: &str) -> String {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -291,5 +294,27 @@ mod tests {
         let result_json_value: Value = serde_json::from_str(&content).unwrap();
 
         assert_eq!(result_json_value, expected_json_value);
+    }
+
+    #[tokio::test]
+    async fn once_a_listing_failed_no_other_starts_and_those_started_finish_first() {
+        const BROKEN: &str = "GET /v1/artifact/run-1/broken/";
+        const SLOW: &str = "GET /v1/artifact/run-1/slow/";
+        let slow = Reply::json(200, "[]").after(Duration::from_millis(300));
+        let api = MockApi::start([
+            (BROKEN, Reply::json(500, "")),
+            (SLOW, slow),
+            ("GET /v1/artifact/run-1/queued/", Reply::json(200, "[]")),
+        ])
+        .await;
+        let client = RapiReqwestClient::new(&api.base_url, "api-key");
+        let directories = ["run-1/broken/", "run-1/slow/", "run-1/queued/"].map(String::from);
+
+        // Two at a time: `queued` waits until `broken` or `slow` has finished.
+        let listed = list_directories(&client, &directories, 2).await;
+
+        assert!(matches!(listed, Err(ArtifactError::ListFailed { .. })));
+        // `slow` was answered before the error was returned, and `queued` never asked for.
+        assert_eq!(api.routes(), [BROKEN, SLOW]);
     }
 }

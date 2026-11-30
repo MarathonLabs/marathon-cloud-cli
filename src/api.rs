@@ -997,6 +997,291 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    use tempfile::tempdir;
+
+    use crate::mock_api::{MockApi, Reply};
+
+    const API_KEY: &str = "api-test-key-0123456789";
+    const GET_RUN: &str = "GET /v1/run/run-1";
+    const FINISHED_RUN: &str =
+        r#"{"id":"run-1","state":"passed","completed":"2026-11-28T12:00:00Z"}"#;
+    const DEVICES: &str = "GET /v1/devices/android";
+
+    /// Asserts that no request to `api` had the API key, or an `api_key` parameter, in its URL.
+    fn assert_no_key_in_urls(api: &MockApi) {
+        for request in api.requests() {
+            let target = &request.target;
+            assert!(
+                !target.contains("api_key") && !target.contains(API_KEY),
+                "{target}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_carry_the_api_key_in_the_header_only() {
+        let api = MockApi::start([
+            (GET_RUN, Reply::json(200, FINISHED_RUN)),
+            ("GET /v1/artifact/run-1/", Reply::json(200, "[]")),
+            (DEVICES, Reply::json(200, "[]")),
+        ])
+        .await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        client.get_run("run-1").await.unwrap();
+        client.list_artifact("run-1").await.unwrap();
+        client.get_devices_android().await.unwrap();
+        // Unknown to this API, as to an older one: none.
+        assert!(client.get_download_config("run-1").await.unwrap().is_none());
+
+        assert_eq!(
+            api.keyed(API_KEY),
+            [
+                "GET /v1/run/run-1 header",
+                "GET /v1/artifact/run-1/ header",
+                "GET /v1/devices/android header",
+                "GET /v2/artifact/run-1/download-config header",
+            ]
+        );
+        assert_no_key_in_urls(&api);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_is_sent_once_and_a_401_is_the_invalid_token_error() {
+        let api = MockApi::start([(GET_RUN, Reply::json(401, r#"{"error":"Can't authorize"}"#))]);
+        let api = api.await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let error = client.get_run("run-1").await.err().unwrap();
+
+        assert_eq!(
+            format!("{error:#}"),
+            "Invalid authentication token. Did you supply correct API token?\n\
+             error = HTTP status client error (401 Unauthorized)"
+        );
+        assert_eq!(api.keyed(API_KEY), ["GET /v1/run/run-1 header"]);
+        assert_no_key_in_urls(&api);
+
+        let failures = [
+            Reply::json(500, ""),
+            Reply::json(403, r#"{"error":"Forbidden"}"#),
+            Reply::json(404, ""),
+            Reply::Disconnect,
+        ];
+        for failure in failures {
+            let api = MockApi::start([(GET_RUN, failure)]).await;
+            let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+            assert!(client.get_run("run-1").await.is_err());
+
+            assert_eq!(api.keyed(API_KEY), ["GET /v1/run/run-1 header"]);
+        }
+    }
+
+    /// What follows the target in the error for a redirect from the API.
+    const BASE_URL_HINT: &str =
+        "; use the canonical HTTPS base URL (e.g. https://cloud.marathonlabs.io/api)";
+
+    #[tokio::test]
+    async fn no_redirect_is_followed() {
+        let elsewhere = MockApi::start([("GET /elsewhere", Reply::json(200, "[]"))]).await;
+        let redirect = Reply::Redirect(302, format!("{}/elsewhere", elsewhere.base_url));
+        let api = MockApi::start([(DEVICES, redirect)]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let error = client.get_devices_android().await.err().unwrap();
+
+        let target = format!("{}/elsewhere", elsewhere.base_url);
+        let expected = format!("The API answered with a redirect to {target}{BASE_URL_HINT}");
+        assert_eq!(error.to_string(), expected);
+        // The API key in the header would have gone along.
+        assert_eq!(elsewhere.routes(), Vec::<String>::new());
+    }
+
+    /// The error of `get_run` against an API that answers it with `reply`.
+    async fn error_of_get_run(reply: Reply) -> String {
+        let api = MockApi::start([(GET_RUN, reply)]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+        format!("{:#}", client.get_run("run-1").await.err().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_reported_with_its_target_without_query_fragment_or_userinfo() {
+        let target = "https://user:password@cloud.example/api/v1/run/run-1?api_key=k&x=1#top";
+        assert_eq!(
+            error_of_get_run(Reply::Redirect(301, target.to_owned())).await,
+            format!(
+                "The API answered with a redirect to https://cloud.example/api/v1/run/run-1\
+                 {BASE_URL_HINT}"
+            )
+        );
+
+        // A relative target, from the request's URL, and none at all.
+        let relative = error_of_get_run(Reply::Redirect(307, "/api/run-1?x=1".to_owned())).await;
+        let expected_end = format!("/api/run-1{BASE_URL_HINT}");
+        assert!(
+            relative.starts_with("The API answered with a redirect to http://127.0.0.1:")
+                && relative.ends_with(&expected_end),
+            "{relative}"
+        );
+        assert_eq!(
+            error_of_get_run(Reply::json(302, "")).await,
+            format!("The API answered with a redirect{BASE_URL_HINT}")
+        );
+    }
+
+    /// The `run-1/a.txt` artifact.
+    fn artifact() -> Artifact {
+        Artifact {
+            id: "run-1/a.txt".to_owned(),
+            name: "a.txt".to_owned(),
+            is_file: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_download_follows_the_api_s_302_and_no_other_redirect() {
+        let storage = MockApi::start([("GET /results/run-1/a.txt", Reply::json(200, "a"))]).await;
+        let target = format!("{}/results/run-1/a.txt", storage.base_url);
+        let output = tempdir().unwrap();
+        for status in [301, 303, 307, 308] {
+            let redirect = Reply::Redirect(status, target.clone());
+            let api = MockApi::start([("GET /v1/artifact", redirect)]).await;
+            let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+            let downloaded =
+                client.download_artifact(artifact(), output.path().to_owned(), "run-1");
+            let error = downloaded.await.err().unwrap().to_string();
+
+            let expected = format!("The API answered with a redirect to {target}{BASE_URL_HINT}");
+            assert_eq!(error, expected);
+        }
+        assert_eq!(storage.routes(), Vec::<String>::new());
+
+        // A storage redirecting in turn.
+        let elsewhere = MockApi::start([("GET /elsewhere", Reply::json(200, "a"))]).await;
+        let onwards = Reply::Redirect(302, format!("{}/elsewhere", elsewhere.base_url));
+        let storage = MockApi::start([("GET /results/run-1/a.txt", onwards)]).await;
+        let target = format!("{}/results/run-1/a.txt", storage.base_url);
+        let api = MockApi::start([("GET /v1/artifact", Reply::Redirect(302, target))]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let downloaded = client.download_artifact(artifact(), output.path().to_owned(), "run-1");
+        let error = downloaded.await.err().unwrap().to_string();
+
+        assert_eq!(
+            error,
+            "The storage answered the download of an artifact with a redirect"
+        );
+        assert_eq!(elsewhere.routes(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_api_key_is_found_anywhere_in_a_url_in_any_form() {
+        let key = "dlKey0123456789abcdefghij";
+        // `dl` percent-encoded.
+        let encoded = "%64%6CKey0123456789abcdefghij";
+        let urls = [
+            format!("https://storage.example/results/{key}/a.txt"),
+            format!("https://storage.example/results/{encoded}/a.txt"),
+            format!("https://storage.example/a.txt?{key}=1"),
+            format!("https://storage.example/a.txt?x=prefix{key}suffix"),
+            format!("https://storage.example/a.txt?x={encoded}"),
+            format!("https://storage.example/a.txt#{key}"),
+            format!("https://storage.example/a.txt#{encoded}"),
+            format!("https://{key}@storage.example/a.txt"),
+            format!("https://user:{encoded}@storage.example/a.txt"),
+        ];
+        for url in urls {
+            assert!(carries_api_key(&Url::parse(&url).unwrap(), key), "{url}");
+        }
+
+        // Form-encoded, a `+` standing for a space, which only a form's decoding reads so.
+        let form_encoded = Url::parse("https://storage.example/a.txt?x=dl+key%2F0123").unwrap();
+        assert!(carries_api_key(&form_encoded, "dl key/0123"));
+
+        let presigned = "https://storage.example/results/run-1/a.txt?X-Amz-Signature=0f1e";
+        assert!(!carries_api_key(&Url::parse(presigned).unwrap(), key));
+        assert!(!carries_api_key(&Url::parse(presigned).unwrap(), ""));
+    }
+
+    #[tokio::test]
+    async fn the_download_isn_t_redirected_to_a_url_with_the_api_key() {
+        let storage = MockApi::start([]).await;
+        // The API key with its first character percent-encoded, in the path.
+        let encoded = format!("%{:02X}{}", API_KEY.as_bytes()[0], &API_KEY[1..]);
+        let target = format!("{}/results/{encoded}/a.txt", storage.base_url);
+        let api = MockApi::start([("GET /v1/artifact", Reply::Redirect(302, target))]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+        let output = tempdir().unwrap();
+
+        let downloaded = client.download_artifact(artifact(), output.path().to_owned(), "run-1");
+        let error = downloaded.await.err().unwrap().to_string();
+
+        assert_eq!(
+            error,
+            "The API redirected the download of an artifact to a URL with the API key"
+        );
+        assert_eq!(storage.routes(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_artifact_is_downloaded_from_where_the_api_redirects_without_the_api_key() {
+        let storage = MockApi::start([("GET /results/run-1/a.txt", Reply::json(200, "a"))]).await;
+        let target = format!(
+            "{}/results/run-1/a.txt?X-Amz-Signature=0f1e",
+            storage.base_url
+        );
+        let api = MockApi::start([("GET /v1/artifact", Reply::Redirect(302, target))]).await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+        let artifact = Artifact {
+            id: "run-1/a.txt".to_owned(),
+            name: "a.txt".to_owned(),
+            is_file: true,
+        };
+        let output = tempdir().unwrap();
+
+        let downloaded = client.download_artifact(artifact, output.path().to_owned(), "run-1");
+        downloaded.await.unwrap();
+
+        let content = std::fs::read_to_string(output.path().join("a.txt")).unwrap();
+        assert_eq!(content, "a");
+        assert_eq!(api.keyed(API_KEY), ["GET /v1/artifact header"]);
+        assert_eq!(storage.keyed(API_KEY), ["GET /results/run-1/a.txt none"]);
+        assert_no_key_in_urls(&api);
+        assert_no_key_in_urls(&storage);
+    }
+
+    #[tokio::test]
+    async fn the_artifacts_of_a_run_are_listed_with_a_slash_after_its_id() {
+        let directory = r#"[{"id":"run-1/logs/","name":"logs","is_file":false}]"#;
+        let api = MockApi::start([
+            ("GET /v1/artifact/run-1/", Reply::json(200, directory)),
+            ("GET /v1/artifact/run-1/logs/", Reply::json(200, "[]")),
+        ])
+        .await;
+        let client = RapiReqwestClient::new(&api.base_url, API_KEY);
+
+        let listed = client.list_artifact("run-1").await.unwrap();
+        client.list_artifact(&listed[0].id).await.unwrap();
+
+        assert_eq!(
+            api.routes(),
+            ["GET /v1/artifact/run-1/", "GET /v1/artifact/run-1/logs/"]
+        );
+    }
+
+    #[test]
+    fn the_api_key_header_is_sensitive_and_empty_for_a_key_it_cant_hold() {
+        let header = api_key_header(API_KEY);
+        assert_eq!(header, API_KEY);
+        assert!(header.is_sensitive());
+
+        let header = api_key_header("api-test-key\r\n");
+        assert_eq!(header, "");
+        assert!(header.is_sensitive());
+    }
+
     #[test]
     fn test_vec_to_hashmap_valid_input() {
         let input = Some(vec![

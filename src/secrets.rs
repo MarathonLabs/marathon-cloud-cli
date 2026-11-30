@@ -478,3 +478,337 @@ fn frame_symbol(line: &str) -> Option<&str> {
     let numbered = !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
     numbered.then_some(symbol)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::mock_api::LogCapture;
+
+    // The registry is shared by the whole test binary, so each test registers its own strings.
+
+    #[test]
+    fn redacts_the_api_key_as_is_and_url_encoded() {
+        let api_key = "test-key/0123+4567= 89abcdef";
+        register_api_key(api_key);
+
+        let text = format!(
+            "{api_key} | ?api_key=test-key%2F0123%2B4567%3D+89abcdef \
+             | ?api_key=test-key%2F0123%2B4567%3D%2089abcdef"
+        );
+        assert_eq!(
+            redact(&text),
+            "<redacted> | ?api_key=<redacted> | ?api_key=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redacts_registered_credentials() {
+        register("opaque-session-0f3c9a71d2");
+
+        assert_eq!(
+            redact("Bearer opaque-session-0f3c9a71d2 expired"),
+            "Bearer <redacted> expired"
+        );
+    }
+
+    #[test]
+    fn redacts_anything_shaped_like_a_jwt() {
+        let signed = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+        let unsigned = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIyIn0.";
+
+        assert_eq!(
+            redact(&format!("token={signed}, other={unsigned}!")),
+            "token=<redacted>, other=<redacted>!"
+        );
+    }
+
+    #[test]
+    fn redacts_the_signing_parameters_of_presigned_urls() {
+        let url = "https://bucket.r2.example/app.apk?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+                   &X-Amz-Credential=AKIATEST%2F20261130%2Fauto%2Fs3%2Faws4_request\
+                   &X-Amz-Date=20261130T101500Z&X-Amz-Expires=900\
+                   &X-Amz-Security-Token=FQoGZXIvYXdzE%2B%2F%3D&X-Amz-SignedHeaders=host\
+                   &X-Amz-Signature=8f1c0e9d2b7a";
+
+        assert_eq!(
+            redact(&format!("error sending request for url ({url})")),
+            "error sending request for url (https://bucket.r2.example/app.apk\
+             ?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=<redacted>\
+             &X-Amz-Date=20261130T101500Z&X-Amz-Expires=900&X-Amz-Security-Token=<redacted>\
+             &X-Amz-SignedHeaders=host&X-Amz-Signature=<redacted>)"
+        );
+    }
+
+    #[test]
+    fn replaces_a_longer_credential_before_one_it_contains() {
+        register("nested-secret-1");
+        register("nested-secret-1-and-more");
+
+        assert_eq!(redact("[nested-secret-1-and-more]"), "[<redacted>]");
+    }
+
+    #[test]
+    fn leaves_text_without_credentials_alone() {
+        register("");
+        register("short");
+        let text = "status_code = 500, body = {\"error\": \"short of disk space\"}";
+
+        assert!(matches!(redact(text), Cow::Borrowed(t) if t == text));
+    }
+
+    #[test]
+    fn redacts_an_api_key_however_short_but_never_an_empty_one() {
+        // With a character that random names, such as those of temporary directories, lack, so
+        // that the key can't turn up in another test's text.
+        register_api_key("Z~4");
+        register_api_key("");
+
+        assert_eq!(
+            redact("unknown key Z~4 (api_key=Z%7E4)"),
+            "unknown key <redacted> (api_key=<redacted>)"
+        );
+        let text = "an error without the key";
+        assert!(matches!(redact(text), Cow::Borrowed(t) if t == text));
+    }
+
+    #[test]
+    fn leaves_strings_only_shaped_like_a_jwt_alone() {
+        // Not base64url, and a JSON header without `alg`.
+        let text = "ids eyJabc.def.ghi and eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiIxIn0.c2ln";
+
+        assert!(matches!(redact(text), Cow::Borrowed(t) if t == text));
+    }
+
+    #[test]
+    fn finds_a_jwt_that_starts_inside_something_only_shaped_like_one() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+
+        assert_eq!(
+            redact(&format!("eyJabc.def.{jwt}")),
+            "eyJabc.def.<redacted>"
+        );
+        assert_eq!(redact(&format!("eyJabc.{jwt}")), "eyJabc.<redacted>");
+    }
+
+    #[test]
+    fn redacts_overlapping_credentials_as_one_and_nothing_in_a_replacement() {
+        let secrets = ["abc-def", "def-ghi", "IUz", "dac"].map(String::from);
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+
+        // `IUz` is in the JWT, and `dac` in `<redacted>`.
+        assert_eq!(
+            redact_with(&format!("[abc-def-ghi] [{jwt}] [dac]"), &secrets),
+            "[<redacted>] [<redacted>] [<redacted>]"
+        );
+    }
+
+    /// `redact_with(text, secrets)` on another thread, or `None` when it takes over 10 seconds.
+    fn redacted_promptly(text: String, secrets: &[&str]) -> Option<String> {
+        let secrets: Vec<String> = secrets.iter().map(|&secret| secret.to_owned()).collect();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(redact_with(&text, &secrets).into_owned()));
+        receiver.recv_timeout(Duration::from_secs(10)).ok()
+    }
+
+    #[test]
+    fn a_run_of_matches_becomes_one_redaction() {
+        let started = Instant::now();
+
+        // A mebibyte of a one-character key, then of pairs of keys.
+        let run = format!("x{}y", "a".repeat(1 << 20));
+        assert_eq!(
+            redacted_promptly(run, &["a"]).as_deref(),
+            Some("x<redacted>y")
+        );
+        let pairs = format!("<{}>", "ab".repeat(1 << 19));
+        let redacted = redacted_promptly(pairs, &["a", "b"]);
+        assert_eq!(redacted.as_deref(), Some("<<redacted>>"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cuts_the_redacted_text_after_4_kib_but_never_a_credential_a_char_or_a_redaction() {
+        // A mebibyte where every other character is the key.
+        let redacted = redacted_promptly("ab".repeat(1 << 19), &["a"]).unwrap();
+        assert!(redacted.len() < 10 * 1024, "{} bytes", redacted.len());
+        assert!(redacted.starts_with("<redacted>b<redacted>b"), "{redacted}");
+        assert!(redacted.ends_with(&format!("b{TRUNCATED}")), "{redacted}");
+
+        // A credential straddling the limit, and a char straddling it.
+        let straddling = format!("{}secret-9{}", "x".repeat(4090), "y".repeat(100));
+        let expected = format!("{}{TRUNCATED}", "x".repeat(4090));
+        assert_eq!(redact_with(&straddling, &["secret-9".to_owned()]), expected);
+        let accented = format!("x{}", "é".repeat(5000));
+        let expected = format!("x{}{TRUNCATED}", "é".repeat(2047));
+        assert_eq!(redact_with(&accented, &[]), expected);
+    }
+
+    #[test]
+    fn lookalikes_of_jwts_cost_one_decoding_per_word() {
+        // Each `eyJ` of the first word starts a lookalike: decoding each of them, from where it
+        // starts to the end of the word, would take quadratic time.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+        let lookalikes = format!("{}.payload.signature {jwt}", "eyJ".repeat(1 << 18));
+        let length = lookalikes.len();
+
+        let redacted = redacted_promptly(lookalikes, &[]).expect("redacted within 10 seconds");
+
+        assert!(redacted.ends_with(TRUNCATED), "{length}: {redacted}");
+        let jwt_at_the_start = format!("{jwt} {}.payload.signature", "eyJ".repeat(1 << 18));
+        let redacted = redacted_promptly(jwt_at_the_start, &[]).unwrap();
+        assert!(redacted.starts_with("<redacted> eyJeyJ"), "{redacted}");
+    }
+
+    #[test]
+    fn the_logger_redacts_each_record() {
+        let logger = RedactingLogger(LogCapture::default());
+        let url =
+            "https://storage/artifacts/eyJhbGciOiJub25lIn0.eyJsb2ciOiJ0ZXN0In0./manifest.json";
+
+        log::Log::log(
+            &logger,
+            &log::Record::builder()
+                .args(format_args!(
+                    "Retrying error sending request for url ({url})"
+                ))
+                .level(log::Level::Warn)
+                .target("s3::request")
+                .build(),
+        );
+        log::Log::log(
+            &logger,
+            &log::Record::builder()
+                .args(format_args!("Downloading {} artifacts:", 3))
+                .level(log::Level::Debug)
+                .target("marathon_cloud::artifacts")
+                .build(),
+        );
+
+        assert_eq!(
+            logger.0.lines(),
+            [
+                "WARN s3::request: Retrying error sending request for url \
+                 (https://storage/artifacts/<redacted>/manifest.json)",
+                "DEBUG marathon_cloud::artifacts: Downloading 3 artifacts:",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panic_message_is_redacted_and_withheld_while_the_registry_is_locked() {
+        let secrets = RwLock::new(vec!["held-secret-1".to_owned()]);
+        let message = "Failed with held-secret-1";
+        assert_eq!(
+            printed_panic_message(message, &secrets).as_deref(),
+            Some("Failed with <redacted>")
+        );
+        assert_eq!(printed_panic_message("Failed", &secrets), None);
+
+        let held = secrets.write().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let printed = thread::scope(|scope| {
+            let secrets = &secrets;
+            scope.spawn(move || {
+                let printed = printed_panic_message(message, secrets).map(Cow::into_owned);
+                let _ = sender.send(printed);
+            });
+            // Without waiting for `held`, as a blocking read would.
+            let printed = receiver.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            printed
+        });
+
+        assert_eq!(printed, Ok(Some(MESSAGE_WITHHELD.to_owned())));
+        let location = Location::caller();
+        let report = panic_report(
+            Some("main"),
+            Some(location),
+            MESSAGE_WITHHELD,
+            BacktraceStyle::Off,
+        );
+        assert!(report.starts_with(&format!("\nthread 'main' panicked at {location}:\n")));
+        assert!(report.contains(MESSAGE_WITHHELD) && !report.contains("held-secret-1"));
+    }
+
+    #[test]
+    fn a_panic_report_has_the_default_hook_s_format() {
+        let location = Location::caller();
+
+        assert_eq!(
+            panic_report(
+                Some("main"),
+                Some(location),
+                "Failed to patch <redacted>",
+                BacktraceStyle::Off
+            ),
+            format!(
+                "\nthread 'main' panicked at {location}:\nFailed to patch <redacted>\n\
+                 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+            )
+        );
+        // Not panicking, this thread has no frame after the panic machinery's to show in short.
+        assert_eq!(
+            panic_report(None, None, "boom", BacktraceStyle::Short),
+            "\nthread '<unnamed>' panicked:\nboom\nstack backtrace:\nnote: Some details are \
+             omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n"
+        );
+        let full = panic_report(None, None, "boom", BacktraceStyle::Full);
+        let frames = full.strip_prefix("\nthread '<unnamed>' panicked:\nboom\nstack backtrace:\n");
+        let first_frame = frames
+            .and_then(|frames| frames.lines().next())
+            .unwrap_or_default();
+        assert!(
+            first_frame.starts_with("   0: ") && first_frame.contains("0x"),
+            "{full}"
+        );
+        assert!(!full.contains("Some details are omitted"), "{full}");
+    }
+
+    #[test]
+    fn the_backtrace_style_follows_rust_backtrace_as_for_the_default_hook() {
+        let style =
+            |value: Option<&str>| BacktraceStyle::from_rust_backtrace(value.map(OsStr::new));
+
+        assert_eq!(style(None), BacktraceStyle::Off);
+        assert_eq!(style(Some("0")), BacktraceStyle::Off);
+        assert_eq!(style(Some("1")), BacktraceStyle::Short);
+        assert_eq!(style(Some("yes")), BacktraceStyle::Short);
+        assert_eq!(style(Some("full")), BacktraceStyle::Full);
+    }
+
+    #[test]
+    fn a_short_backtrace_leaves_out_the_frames_the_default_hook_leaves_out() {
+        let backtrace = "   0: marathon_cloud::secrets::panic_report
+             at ./src/secrets.rs:300:20
+   1: std::sys::backtrace::__rust_end_short_backtrace
+             at /rustc/0/library/std/src/sys/backtrace.rs:174:18
+   2: __rustc::rust_begin_unwind
+             at /rustc/0/library/std/src/panicking.rs:697:5
+   3: marathon_cloud::artifacts::patch_allure_paths::{{closure}}
+             at ./src/artifacts.rs:164:25
+   4: std::sys::backtrace::__rust_begin_short_backtrace
+             at /rustc/0/library/std/src/sys/backtrace.rs:158:18
+   5: main
+";
+
+        assert_eq!(
+            shortened(backtrace),
+            "   0: __rustc::rust_begin_unwind
+             at /rustc/0/library/std/src/panicking.rs:697:5
+   1: marathon_cloud::artifacts::patch_allure_paths::{{closure}}
+             at ./src/artifacts.rs:164:25
+"
+        );
+        assert_eq!(shortened("   0: main\n"), "");
+    }
+}
