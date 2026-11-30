@@ -10,7 +10,10 @@ use async_trait::async_trait;
 use flate2::read::GzDecoder;
 use futures::StreamExt;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use reqwest::{header::LOCATION, redirect, Body, Client, Response, StatusCode, Url};
+use reqwest::{
+    header::{HeaderValue, LOCATION},
+    redirect, Body, Client, Response, StatusCode, Url,
+};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::collections::HashMap;
@@ -28,9 +31,21 @@ use crate::{
 
 use tokio_util::io::ReaderStream;
 
+/// The header that carries the API key.
+const API_KEY_HEADER: &str = "X-API-Key";
+
+/// `api_key` as the value of the `X-API-Key` header, marked sensitive as `bearer_auth` marks a
+/// token: hidden from `Debug`, never indexed by HTTP/2 header compression. A key with a character
+/// that a header can't hold, a line end for instance, can't be one the API issued: it goes empty,
+/// which the API refuses as no key.
+fn api_key_header(api_key: &str) -> HeaderValue {
+    let mut value = HeaderValue::from_str(api_key).unwrap_or(HeaderValue::from_static(""));
+    value.set_sensitive(true);
+    value
+}
+
 #[async_trait]
 pub trait RapiClient {
-    async fn get_token(&self) -> Result<String>;
     #[allow(clippy::too_many_arguments)]
     async fn create_run(
         &self,
@@ -72,21 +87,16 @@ pub trait RapiClient {
     ) -> Result<String>;
     async fn get_run(&self, id: &str) -> Result<TestRun>;
 
-    async fn list_artifact(&self, jwt_token: &str, id: &str) -> Result<Vec<Artifact>>;
+    async fn list_artifact(&self, id: &str) -> Result<Vec<Artifact>>;
     async fn download_artifact(
         &self,
-        jwt_token: &str,
         artifact: Artifact,
         base_path: PathBuf,
         run_id: &str,
     ) -> Result<()>;
 
-    async fn get_devices_android(&self, jwt_token: &str) -> Result<Vec<AndroidDevice>>;
-    async fn get_download_config(
-        &self,
-        jwt_token: &str,
-        run_id: &str,
-    ) -> Result<Option<DownloadConfig>>;
+    async fn get_devices_android(&self) -> Result<Vec<AndroidDevice>>;
+    async fn get_download_config(&self, run_id: &str) -> Result<Option<DownloadConfig>>;
 }
 
 #[derive(Clone)]
@@ -118,8 +128,8 @@ impl Default for RapiReqwestClient {
             client: Client::builder()
                 .pool_idle_timeout(Some(Duration::from_secs(20)))
                 .pool_max_idle_per_host(16)
-                // A redirect could take the request's credentials to another host: the
-                // artifacts' downloads follow theirs without them, see `followed_to_storage`.
+                // A redirect would take the API key in its header to another host: the artifacts'
+                // downloads follow theirs without it, see `followed_to_storage`.
                 .redirect(redirect::Policy::none())
                 .build()
                 .unwrap(),
@@ -129,20 +139,6 @@ impl Default for RapiReqwestClient {
 
 #[async_trait]
 impl RapiClient for RapiReqwestClient {
-    async fn get_token(&self) -> Result<String> {
-        let url = format!("{}/v1/user/jwt", self.base_url);
-        let params = [("api_key", self.api_key.clone())];
-        let url = reqwest::Url::parse_with_params(&url, &params)
-            .map_err(|error| ApiError::InvalidParameters { error })?;
-        let response = self.client.get(url).send().await?;
-        let response = api_error_adapter(response)
-            .await?
-            .json::<GetTokenResponse>()
-            .await
-            .map_err(|error| ApiError::DeserializationFailure { error })?;
-        Ok(response.token)
-    }
-
     async fn create_run(
         &self,
         app: Option<LocalFileReference>,
@@ -182,9 +178,6 @@ impl RapiClient for RapiReqwestClient {
         back_camera: Option<String>,
     ) -> Result<String> {
         let url = format!("{}/v2/run", self.base_url);
-        let params = [("api_key", self.api_key.clone())];
-        let url = reqwest::Url::parse_with_params(&url, &params)
-            .map_err(|error| ApiError::InvalidParameters { error })?;
 
         let mut s3_test_app_path = None;
         if let Some(test_app) = &test_app {
@@ -320,7 +313,13 @@ impl RapiClient for RapiReqwestClient {
             back_camera,
         };
 
-        let response = self.client.post(url).json(&create_request).send().await?;
+        let response = self
+            .client
+            .post(url)
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
+            .json(&create_request)
+            .send()
+            .await?;
         let response = api_error_adapter(response)
             .await?
             .json::<CreateRunResponse>()
@@ -332,11 +331,13 @@ impl RapiClient for RapiReqwestClient {
 
     async fn get_run(&self, id: &str) -> Result<TestRun> {
         let url = format!("{}/v1/run/{}", self.base_url, id);
-        let params = [("api_key", self.api_key.clone())];
-        let url = reqwest::Url::parse_with_params(&url, &params)
-            .map_err(|error| ApiError::InvalidParameters { error })?;
 
-        let response = self.client.get(url).send().await?;
+        let response = self
+            .client
+            .get(url)
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
+            .send()
+            .await?;
         let response = api_error_adapter(response)
             .await?
             .json::<TestRun>()
@@ -345,7 +346,7 @@ impl RapiClient for RapiReqwestClient {
         Ok(response)
     }
 
-    async fn list_artifact(&self, jwt_token: &str, id: &str) -> Result<Vec<Artifact>> {
+    async fn list_artifact(&self, id: &str) -> Result<Vec<Artifact>> {
         // With a slash after the run's ID, as a directory's ID ends: the API redirects a listing
         // without, and the client doesn't follow redirects.
         let slash = if id.ends_with('/') { "" } else { "/" };
@@ -354,7 +355,7 @@ impl RapiClient for RapiReqwestClient {
         let response = self
             .client
             .get(url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
         let response = api_error_adapter(response)
@@ -368,7 +369,6 @@ impl RapiClient for RapiReqwestClient {
 
     async fn download_artifact(
         &self,
-        jwt_token: &str,
         artifact: Artifact,
         base_path: PathBuf,
         run_id: &str,
@@ -389,7 +389,7 @@ impl RapiClient for RapiReqwestClient {
         let src = self
             .client
             .get(url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
         let src = followed_to_storage(&self.client, src, &self.api_key).await?;
@@ -424,13 +424,13 @@ impl RapiClient for RapiReqwestClient {
         Ok(())
     }
 
-    async fn get_devices_android(&self, jwt_token: &str) -> Result<Vec<AndroidDevice>> {
+    async fn get_devices_android(&self) -> Result<Vec<AndroidDevice>> {
         let url = format!("{}/v1/devices/android", self.base_url);
 
         let response = self
             .client
             .get(url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
         let response = api_error_adapter(response)
@@ -442,16 +442,12 @@ impl RapiClient for RapiReqwestClient {
         Ok(response)
     }
 
-    async fn get_download_config(
-        &self,
-        jwt_token: &str,
-        run_id: &str,
-    ) -> Result<Option<DownloadConfig>> {
+    async fn get_download_config(&self, run_id: &str) -> Result<Option<DownloadConfig>> {
         let url = format!("{}/v2/artifact/{}/download-config", self.base_url, run_id);
         let response = self
             .client
             .get(&url)
-            .header("Authorization", format!("Bearer {}", jwt_token))
+            .header(API_KEY_HEADER, api_key_header(&self.api_key))
             .send()
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -534,7 +530,7 @@ async fn api_error_adapter(response: reqwest::Response) -> Result<reqwest::Respo
     }
 }
 
-/// The error for a redirect from the API: not followed, as the request's credentials would go
+/// The error for a redirect from the API: not followed, as the API key in its header would go
 /// along. Its target is shown without its query, fragment and userinfo, which can hold credentials.
 fn redirected(response: &Response) -> ApiError {
     let location = response.headers().get(LOCATION);
@@ -659,14 +655,16 @@ async fn upload_to_s3(
 
     // Request upload URL
     let url = format!("{}/v2/upload/presigned-url", base_url_with_params);
-    let params = [("api_key", api_key.clone())];
-    let url = reqwest::Url::parse_with_params(&url, &params)
-        .map_err(|error| ApiError::InvalidParameters { error })?;
 
     let request_body = UploadRequest {
         filename: file_name.to_string(),
     };
-    let upload_url_response = client.post(url).json(&request_body).send().await?;
+    let upload_url_response = client
+        .post(url)
+        .header(API_KEY_HEADER, api_key_header(&api_key))
+        .json(&request_body)
+        .send()
+        .await?;
     let upload_url_response = api_error_adapter(upload_url_response)
         .await?
         .json::<UploadUrlResponse>()
@@ -883,12 +881,6 @@ pub struct TestRun {
     pub total_run_time_seconds: Option<f64>,
     #[serde(rename = "error_message")]
     pub error_message: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct GetTokenResponse {
-    #[serde(rename = "token")]
-    pub token: String,
 }
 
 #[derive(Deserialize, Clone, Debug)]

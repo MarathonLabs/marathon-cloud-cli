@@ -11,11 +11,7 @@ use log::debug;
 use crate::api::{Artifact, RapiClient, RapiReqwestClient};
 use crate::errors::ArtifactError;
 
-pub async fn fetch_artifact_list(
-    client: &RapiReqwestClient,
-    id: &str,
-    token: &str,
-) -> Result<Vec<Artifact>> {
+pub async fn fetch_artifact_list(client: &RapiReqwestClient, id: &str) -> Result<Vec<Artifact>> {
     let mut artifacts: Vec<Artifact> = Vec::new();
     let mut list: Vec<String> = vec![id.to_owned()];
 
@@ -23,8 +19,7 @@ pub async fn fetch_artifact_list(
         let stats: Vec<Artifact> = stream::iter(list.clone().into_iter())
             .map(|dir| {
                 let client = client.clone();
-                let token = token.to_owned();
-                tokio::spawn(async move { client.list_artifact(&token, &dir).await.unwrap() })
+                tokio::spawn(async move { client.list_artifact(&dir).await.unwrap() })
             })
             .buffer_unordered(num_cpus::get())
             .try_concat()
@@ -53,7 +48,6 @@ pub async fn download_artifacts(
     run_id: &str,
     artifacts: Vec<Artifact>,
     path: &Path,
-    token: &str,
     no_progress_bar: bool,
 ) -> Result<()> {
     debug!("Downloading {} artifacts:", artifacts.len());
@@ -68,14 +62,13 @@ pub async fn download_artifacts(
     stream::iter(artifacts.into_iter())
         .map(|artifact| {
             let client = client.clone();
-            let token = token.to_owned();
             let base_path = path.to_owned();
             let run_id = run_id.to_owned().clone();
             let progress_bar = progress_bar.clone();
             tokio::spawn(async move {
                 for _try in 1..=3 {
                     let download_result = &client
-                        .download_artifact(&token, artifact.clone(), base_path.clone(), &run_id)
+                        .download_artifact(artifact.clone(), base_path.clone(), &run_id)
                         .await;
                     match download_result {
                         Ok(_) => {

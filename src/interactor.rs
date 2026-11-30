@@ -61,9 +61,7 @@ impl DownloadArtifactsInteractor {
             debug!("Test run {} finished", &id);
         }
 
-        let token = client.get_token().await?;
-
-        let download_config = client.get_download_config(&token, id).await?;
+        let download_config = client.get_download_config(id).await?;
         if let Some(config) = download_config {
             formatter.stage("Fetching file list...");
             let manifest = download_v2::fetch_manifest(&config).await?;
@@ -80,12 +78,12 @@ impl DownloadArtifactsInteractor {
             debug!("download-config not available, falling back to legacy path");
 
             formatter.stage("Fetching file list...");
-            let artifacts = fetch_artifact_list(&client, id, &token).await?;
+            let artifacts = fetch_artifact_list(&client, id).await?;
             let test_run_id_prefix = format!("{}/", id);
             let artifacts = filter_artifact_list(artifacts, glob, &test_run_id_prefix)?;
 
             formatter.stage("Downloading files...");
-            download_artifacts(&client, id, artifacts, output, &token, no_progress_bars).await?;
+            download_artifacts(&client, id, artifacts, output, no_progress_bars).await?;
         }
 
         formatter.stage("Patching local relative paths...");
@@ -211,7 +209,6 @@ impl TriggerTestRunInteractor {
         mut formatter: StandardFormatter,
     ) -> Result<bool> {
         let client = RapiReqwestClient::new(base_url, api_key);
-        let token = client.get_token().await?;
 
         formatter.stage("Submitting new run...");
         let id = client
@@ -312,7 +309,7 @@ impl TriggerTestRunInteractor {
                     }
 
                     if let Some(output) = output {
-                        let download_config = client.get_download_config(&token, &id).await?;
+                        let download_config = client.get_download_config(&id).await?;
                         if let Some(config) = download_config {
                             formatter.stage("Fetching file list...");
                             let manifest = download_v2::fetch_manifest(&config).await?;
@@ -328,17 +325,10 @@ impl TriggerTestRunInteractor {
                                 .await?;
                         } else {
                             formatter.stage("Fetching file list...");
-                            let artifacts = fetch_artifact_list(&client, &id, &token).await?;
+                            let artifacts = fetch_artifact_list(&client, &id).await?;
                             formatter.stage("Downloading files...");
-                            download_artifacts(
-                                &client,
-                                &id,
-                                artifacts,
-                                output,
-                                &token,
-                                no_progress_bars,
-                            )
-                            .await?;
+                            download_artifacts(&client, &id, artifacts, output, no_progress_bars)
+                                .await?;
                         }
                         formatter.stage("Patching local relative paths...");
                         patch_allure_paths(output).await?;
@@ -409,9 +399,8 @@ impl GetDeviceCatalogInteractor {
         }
         let client = RapiReqwestClient::new(base_url, api_key);
 
-        let token = client.get_token().await?;
         let devices = match platform {
-            Platform::Android => client.get_devices_android(&token).await?,
+            Platform::Android => client.get_devices_android().await?,
             Platform::iOS => todo!(),
         };
         if let Some(progress_bar) = progress_bar {
