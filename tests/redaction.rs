@@ -95,14 +95,16 @@ fn with_rust_backtrace_full_a_redacted_panic_has_a_full_backtrace() {
 
     assert_eq!(redacted.code, Some(101), "{}", redacted.stderr);
     for stderr in [&redacted.stderr, &by_default.stderr] {
-        // Every frame, the runtime's too, each with its address, and no note.
+        // Every frame, each with its address, and no note: the panic machinery's frames too,
+        // which a short backtrace leaves out. (Not the runtime's, at the bottom of the stack: a
+        // stack walk on 32-bit Windows doesn't reach them.)
         let frames = backtrace(stderr);
         let first = frames.lines().next().unwrap_or_default();
         assert!(
             first.starts_with("   0: ") && first.contains("0x"),
             "{stderr}"
         );
-        assert!(frames.contains("__rust_begin_short_backtrace"), "{stderr}");
+        assert!(frames.contains("__rust_end_short_backtrace"), "{stderr}");
         assert!(!stderr.contains("Some details are omitted"), "{stderr}");
     }
 }
