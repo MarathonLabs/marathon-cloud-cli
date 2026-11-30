@@ -6,6 +6,8 @@ use thiserror::Error;
 use tokio::{io, task::JoinError};
 use url::ParseError;
 
+use crate::secrets::redact;
+
 #[derive(Error, Debug)]
 pub enum ApiError {
     #[error("Invalid parameters for url")]
@@ -125,16 +127,19 @@ pub enum FilteringConfigurationError {
 }
 
 //Dumps the error to output recursively by looking at the source()
+//Every message is redacted: errors can quote responses, which can echo credentials.
 pub fn default_error_handler(
     error: Box<dyn std::error::Error + Send + 'static>,
     output: &mut dyn Write,
 ) {
     let red = Style::new().red();
-    _ = writeln!(output, "error: {}", red.apply_to(&error));
+    let message = error.to_string();
+    _ = writeln!(output, "error: {}", red.apply_to(redact(&message)));
 
     let mut error: &dyn std::error::Error = error.as_ref();
     while let Some(source) = error.source() {
-        _ = writeln!(output, "caused by: {}", red.apply_to(source));
+        let message = source.to_string();
+        _ = writeln!(output, "caused by: {}", red.apply_to(redact(&message)));
         error = source;
     }
 }

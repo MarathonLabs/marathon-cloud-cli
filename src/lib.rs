@@ -11,3 +11,4 @@ pub mod hash;
 mod interactor;
 mod progress;
 mod pull;
+mod secrets;

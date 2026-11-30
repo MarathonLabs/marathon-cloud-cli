@@ -27,6 +27,7 @@ use crate::{
     errors::{ApiError, EnvArgError, InputError},
     filtering::model::SparseMarathonfile,
     pull::PullFileConfig,
+    secrets,
 };
 
 use tokio_util::io::ReaderStream;
@@ -108,6 +109,7 @@ pub struct RapiReqwestClient {
 
 impl RapiReqwestClient {
     pub fn new(base_url: &str, api_key: &str) -> RapiReqwestClient {
+        secrets::register_api_key(api_key);
         let non_sanitized = base_url.to_string();
         RapiReqwestClient {
             base_url: non_sanitized
@@ -458,6 +460,13 @@ impl RapiClient for RapiReqwestClient {
             .json::<DownloadConfig>()
             .await
             .map_err(|error| ApiError::DeserializationFailure { error })?;
+        // The storage's temporary credentials, so that whatever quotes them later is redacted.
+        // The access key ID too: not secret alone, but issued to this client only, and redacted
+        // already as the `X-Amz-Credential` of presigned URLs.
+        let credentials = &config.credentials;
+        secrets::register(&credentials.access_key_id);
+        secrets::register(&credentials.secret_access_key);
+        secrets::register(&credentials.session_token);
         Ok(Some(config))
     }
 }
@@ -502,7 +511,7 @@ async fn api_error_adapter(response: reqwest::Response) -> Result<reqwest::Respo
         Err(error) => {
             //Strip sensitive information
             let error = error.without_url();
-            let body = response.text().await?;
+            let body = response.text().await.map_err(reqwest::Error::without_url)?;
             if let Some(status_code) = error.status() {
                 match status_code {
                     StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {

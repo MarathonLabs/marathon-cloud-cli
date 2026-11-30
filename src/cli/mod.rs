@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use crate::cli::model::BatchIsolation;
 use crate::errors::default_error_handler;
 use crate::interactor::{DownloadArtifactsInteractor, GetDeviceCatalogInteractor};
+use crate::secrets::{self, RedactingLogger};
 
 #[derive(Parser)]
 #[command(
@@ -32,12 +33,18 @@ pub struct Cli {
 
 impl Cli {
     pub async fn run() -> Result<()> {
+        secrets::redact_panics();
         let cli = Cli::parse();
-        simple_logger::SimpleLogger::new()
+        // `with_level` replaces the level that `env` read from `RUST_LOG`, which so has never had
+        // an effect. Kept as is for now; to be fixed separately.
+        let logger = simple_logger::SimpleLogger::new()
             .env()
-            .with_level(cli.verbose.log_level_filter())
-            .init()
-            .unwrap();
+            .with_level(cli.verbose.log_level_filter());
+        // What `SimpleLogger::init` does, with the logger wrapped to redact what it writes.
+        #[cfg(windows)]
+        simple_logger::set_up_windows_color_terminal();
+        log::set_max_level(logger.max_level());
+        log::set_logger(Box::leak(Box::new(RedactingLogger(logger)))).unwrap();
 
         let result = match cli.command {
             Some(Commands::Run(args)) => {

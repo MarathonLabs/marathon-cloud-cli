@@ -58,6 +58,9 @@ regex = "1.12.3"
 md-5 = "0.10.6"
 pathdiff = "0.2"
 rust-s3 = { version = "0.37", default-features = false, features = ["tokio-rustls-tls"] }
+# Decodes the header of what looks like a JWT, to tell whether to redact it; reqwest already
+# depends on this version
+base64 = "0.23"
 
 [dev-dependencies]
 rstest = "0.18.2"

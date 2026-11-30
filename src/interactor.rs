@@ -28,6 +28,7 @@ use crate::{
     filtering::model::SparseMarathonfile,
     formatter::{Formatter, StandardFormatter},
     progress::{TestRunFinished, TestRunStarted},
+    secrets,
 };
 
 pub struct DownloadArtifactsInteractor {}
@@ -304,7 +305,9 @@ impl TriggerTestRunInteractor {
                     }
                     if let Some(error_message) = stat.error_message {
                         formatter.message("Error message:");
-                        let formatted_error_message = error_message.replace("\n", "\n\t");
+                        // Server text that may quote requests, so credentials are redacted.
+                        let formatted_error_message =
+                            secrets::redact(&error_message).replace("\n", "\n\t");
                         formatter.message(&format!("\t{}", formatted_error_message));
                     }
 
