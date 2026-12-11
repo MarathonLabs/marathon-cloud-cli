@@ -3,7 +3,10 @@ use std::path::Path;
 use anyhow::Context;
 use async_zip::{tokio::write::ZipFileWriter, Compression, ZipEntryBuilder};
 use log::debug;
-use tokio::{fs::File, io::AsyncReadExt};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncWriteExt},
+};
 use walkdir::DirEntry;
 
 pub async fn zip_dir<T>(
@@ -23,9 +26,13 @@ where
     for entry in it {
         let path = entry.path();
         let name = path.strip_prefix(prefix)?;
+        // Zip entry names separate folders with '/' on every OS (APPNOTE 4.4.17.1): with
+        // Windows' '\', unzip and the backend extract one file named `Runner.app\Info.plist`.
         let path_as_string = name
-            .to_str()
-            .map(str::to_owned)
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join("/"))
             .with_context(|| format!("{name:?} Is a Non UTF-8 Path"))?;
 
         if path.is_file() {
@@ -41,5 +48,8 @@ where
         }
     }
     zip.close().await?;
+    // A tokio file hands its last write to a background thread: without the flush, the end of
+    // the archive can still be on its way to the disk when the file is read for the upload.
+    writer.flush().await?;
     Ok(())
 }

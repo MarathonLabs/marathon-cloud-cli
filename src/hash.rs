@@ -1,8 +1,11 @@
 use anyhow::Result;
 use md5::{Digest, Md5};
-use std::{io::BufRead, path::PathBuf};
+use std::{io::BufRead, path::PathBuf, sync::Arc};
 
-use crate::{cli::model::LocalFileReference, errors::InputError};
+use crate::{
+    cli::model::{Artifact, LocalFileReference},
+    errors::InputError,
+};
 
 pub(crate) async fn md5_optional(path: Option<PathBuf>) -> Result<Option<LocalFileReference>> {
     if let Some(path) = &path {
@@ -14,12 +17,13 @@ pub(crate) async fn md5_optional(path: Option<PathBuf>) -> Result<Option<LocalFi
 }
 
 // The file has to be a binary file, otherwise different OSes will produce different results
-pub(crate) async fn md5(path: PathBuf) -> Result<LocalFileReference> {
+pub(crate) async fn md5(artifact: impl Into<Artifact>) -> Result<LocalFileReference> {
+    let Artifact { path, staging } = artifact.into();
     if !path.exists() {
         return Err(InputError::InvalidFileName { path: path.clone() })?;
     }
 
-    let path = path.clone();
+    let staging = staging.map(Arc::new);
     let worker = tokio::task::spawn_blocking(move || {
         let mut hasher = Md5::new();
 
@@ -42,6 +46,7 @@ pub(crate) async fn md5(path: PathBuf) -> Result<LocalFileReference> {
         LocalFileReference {
             path: path.to_path_buf(),
             md5: format!("{:x}", digest),
+            staging,
         }
     });
 
