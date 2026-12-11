@@ -85,6 +85,9 @@ pub enum InputError {
     #[error("Invalid input file. All file paths should be valid UTF8\npath = {path}")]
     NonUTF8Path { path: PathBuf },
 
+    #[error("The flow is a symlink its folder lists under another name: give the name exactly as listed.{hint}\npath = {path}")]
+    SymlinkedFlowName { path: PathBuf, hint: String },
+
     #[error("The system's temporary directory is inside the folder to zip, so the zip would contain itself. Set TMPDIR to a directory outside it\npath = {path}\ntemporary directory = {temp_root}")]
     StagingInsideInput { path: PathBuf, temp_root: PathBuf },
 

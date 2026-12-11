@@ -29,12 +29,10 @@ pub(crate) fn validate_flow(test_application: &Path, flow: &str) -> Result<Strin
     // case-insensitive disk the case of the names on it.
     let canonical_flow = match (absolute_flow.parent(), absolute_flow.file_name()) {
         // The zip holds a symlinked flow under the link's name: keep the link, as its folder
-        // spells it.
+        // lists it.
         (Some(parent), Some(name)) if absolute_flow.symlink_metadata()?.is_symlink() => {
             let parent = parent.canonicalize()?;
-            let name = spelled_on_disk(&parent, name)?.ok_or(InputError::InvalidFileName {
-                path: absolute_flow.clone(),
-            })?;
+            let name = link_name_on_disk(&parent, name, &absolute_flow)?;
             parent.join(name)
         }
         _ => absolute_flow.canonicalize()?,
@@ -56,26 +54,44 @@ pub(crate) fn validate_flow(test_application: &Path, flow: &str) -> Result<Strin
     Ok(relative_flow)
 }
 
-/// The entry of `folder` that `name` opens, spelled as the folder lists it: `name` itself, or on
-/// a case-insensitive disk the one entry equal to it ignoring case. None when no entry, or
-/// several, match.
-fn spelled_on_disk(folder: &Path, name: &OsStr) -> io::Result<Option<OsString>> {
+/// The name `folder` lists the symlink `link` under, `typed` being the name `link` was given with.
+/// A name equal to `typed` ignoring case can be another entry, so it's never taken: on Unix the
+/// entry has to be `link` itself, the same file not followed; elsewhere `typed` has to be listed.
+fn link_name_on_disk(folder: &Path, typed: &OsStr, link: &Path) -> Result<OsString> {
     let entries = std::fs::read_dir(folder)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
-    if entries.iter().any(|entry| entry == name) {
-        return Ok(Some(name.to_owned()));
+    if entries.iter().any(|entry| entry == typed) {
+        return Ok(typed.to_owned());
     }
-    let Some(lowercase) = name.to_str().map(str::to_lowercase) else {
-        return Ok(None);
-    };
-    let mut matches = entries
-        .into_iter()
-        .filter(|entry| entry.to_str().map(str::to_lowercase).as_ref() == Some(&lowercase));
-    Ok(match (matches.next(), matches.next()) {
-        (Some(entry), None) => Some(entry),
-        _ => None,
-    })
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let link = link.symlink_metadata()?;
+        let same: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                folder
+                    .join(entry)
+                    .symlink_metadata()
+                    .is_ok_and(|entry| entry.dev() == link.dev() && entry.ino() == link.ino())
+            })
+            .collect();
+        if let [entry] = same.as_slice() {
+            return Ok((*entry).to_owned());
+        }
+    }
+    let lowercase = typed.to_str().map(str::to_lowercase);
+    let hint = entries
+        .iter()
+        .find(|entry| lowercase.is_some() && entry.to_str().map(str::to_lowercase) == lowercase)
+        .map(|entry| format!(" A similar name in its folder: {}", entry.to_string_lossy()))
+        .unwrap_or_default();
+    Err(InputError::SymlinkedFlowName {
+        path: link.to_path_buf(),
+        hint,
+    }
+    .into())
 }
 
 #[cfg(test)]
@@ -235,5 +251,34 @@ mod tests {
 
         assert_eq!(name, "Shared.yaml");
         assert!(zip_entries(&flows).await.contains(&name));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_flow_is_found_as_itself_not_by_a_similar_name() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("flows");
+        std::fs::create_dir(&folder).unwrap();
+        let target = dir.path().join("target.yaml");
+        std::fs::write(&target, "appId: x").unwrap();
+        // The link `É.yaml`, composed, beside a regular `é.yaml`, decomposed: the decomposed
+        // `É.yaml` lowercases to the regular file's name, not the link's.
+        let link = folder.join("\u{c9}.yaml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let other = folder.join("e\u{301}.yaml");
+        if other.symlink_metadata().is_ok() {
+            eprintln!("skipped: this disk takes `e\u{301}.yaml` for `\u{c9}.yaml`");
+            return;
+        }
+        std::fs::write(&other, "appId: y").unwrap();
+
+        let name = link_name_on_disk(
+            &folder.canonicalize().unwrap(),
+            OsStr::new("E\u{301}.yaml"),
+            &link,
+        )
+        .unwrap();
+
+        assert_eq!(name, "\u{c9}.yaml");
     }
 }
