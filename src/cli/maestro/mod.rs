@@ -81,15 +81,8 @@ fn link_name_on_disk(folder: &Path, typed: &OsStr, link: &Path) -> Result<OsStri
             return Ok((*entry).to_owned());
         }
     }
-    let lowercase = typed.to_str().map(str::to_lowercase);
-    let hint = entries
-        .iter()
-        .find(|entry| lowercase.is_some() && entry.to_str().map(str::to_lowercase) == lowercase)
-        .map(|entry| format!(" A similar name in its folder: {}", entry.to_string_lossy()))
-        .unwrap_or_default();
     Err(InputError::SymlinkedFlowName {
         path: link.to_path_buf(),
-        hint,
     }
     .into())
 }
