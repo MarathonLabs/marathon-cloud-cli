@@ -50,8 +50,8 @@ pub(crate) async fn run(
     for flow in &flows {
         debug!("Validating flow: {}", &flow);
         let validated_flow = maestro::validate_flow(&test_application_arg, flow)?;
-        debug!("Validated flow: {}", &validated_flow.to_string_lossy());
-        validated_flows.push(validated_flow.to_string_lossy().to_string());
+        debug!("Validated flow: {}", validated_flow);
+        validated_flows.push(validated_flow);
     }
 
     let present_wait: bool = match common.wait {
