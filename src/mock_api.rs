@@ -56,6 +56,8 @@ pub(crate) struct Request {
     /// The `api_key` query parameter.
     pub(crate) api_key_query: Option<String>,
     pub(crate) authorization: Option<String>,
+    /// The body, as text.
+    pub(crate) body: String,
 }
 
 pub(crate) struct MockApi {
@@ -238,14 +240,14 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
         }
     }
 
-    let mut body_length = data.len() - head_length;
-    while body_length < content_length {
+    while data.len() - head_length < content_length {
         let read = socket.read(&mut buffer).await.ok()?;
         if read == 0 {
             return None;
         }
-        body_length += read;
+        data.extend_from_slice(&buffer[..read]);
     }
+    let body = String::from_utf8_lossy(&data[head_length..]).into_owned();
 
     Some(Request {
         route: format!("{method} {path}"),
@@ -253,5 +255,6 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
         api_key_header,
         api_key_query,
         authorization,
+        body,
     })
 }

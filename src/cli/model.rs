@@ -50,6 +50,31 @@ impl From<PathBuf> for Artifact {
     }
 }
 
+/// Which test recordings a run keeps.
+#[derive(Debug, clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenRecording {
+    /// The recordings of failed tests.
+    #[clap(name = "on-failure")]
+    OnFailure,
+    /// Every test's recording.
+    #[clap(name = "always")]
+    Always,
+    /// No recording: no recorder runs during the tests.
+    #[clap(name = "never")]
+    Never,
+}
+
+impl ScreenRecording {
+    /// The value the API takes.
+    pub fn api_value(self) -> &'static str {
+        match self {
+            ScreenRecording::OnFailure => "on_failure",
+            ScreenRecording::Always => "always",
+            ScreenRecording::Never => "never",
+        }
+    }
+}
+
 #[derive(Debug, clap::ValueEnum, Clone, PartialEq, Eq)]
 pub enum BatchIsolation {
     #[clap(name = "default")]

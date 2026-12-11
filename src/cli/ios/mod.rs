@@ -406,6 +406,7 @@ pub(crate) async fn run(
             batch_isolation,
             None,
             None,
+            common.screen_recording,
             formatter,
         )
         .await
