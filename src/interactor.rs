@@ -1,6 +1,6 @@
 use crate::{
     bundle::{ApplicationBundleReference, LibraryBundleReference},
-    cli::model::{BatchIsolation, LocalFileReference, Platform},
+    cli::model::{BatchIsolation, LocalFileReference, Platform, ScreenRecording},
     pull::PullFileConfig,
 };
 use anyhow::Result;
@@ -207,6 +207,7 @@ impl TriggerTestRunInteractor {
         batch_isolation: Option<BatchIsolation>,
         front_camera: Option<String>,
         back_camera: Option<String>,
+        screen_recording: Option<ScreenRecording>,
         mut formatter: StandardFormatter,
     ) -> Result<bool> {
         let client = RapiReqwestClient::new(base_url, api_key);
@@ -249,6 +250,7 @@ impl TriggerTestRunInteractor {
                 batch_isolation,
                 front_camera,
                 back_camera,
+                screen_recording,
             )
             .await?;
 
@@ -522,6 +524,7 @@ mod tests {
                 None,
                 "Android".to_owned(),
                 true,
+                None,
                 None,
                 None,
                 None,

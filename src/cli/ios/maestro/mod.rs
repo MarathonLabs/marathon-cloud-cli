@@ -161,6 +161,7 @@ pub(crate) async fn run(
             None,
             None,
             None,
+            common.screen_recording,
             formatter,
         )
         .await

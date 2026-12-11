@@ -9,7 +9,7 @@ use clap::CommandFactory;
 use clap::{Args, Parser, Subcommand};
 use std::{io::Write, path::PathBuf};
 
-use crate::cli::model::BatchIsolation;
+use crate::cli::model::{BatchIsolation, ScreenRecording};
 use crate::errors::default_error_handler;
 use crate::interactor::{DownloadArtifactsInteractor, GetDeviceCatalogInteractor};
 use crate::secrets::{self, RedactingLogger};
@@ -356,6 +356,14 @@ Warning: Using this argument may BREAK the 15-minute run promise!"
 
     #[arg(long, help = "The unique identifier (slug) for the project")]
     project: Option<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "Which test recordings to keep [default: on-failure]. always pulls and uploads \
+every test's recording, which makes runs longer and uses more storage"
+    )]
+    screen_recording: Option<ScreenRecording>,
 }
 
 #[derive(Debug, Args)]
@@ -1127,25 +1135,35 @@ mod tests {
 
     /// `marathon-cloud run android --wait false` against `api`, uploading two small APKs.
     async fn run_android(api: &MockApi) -> (i32, String) {
+        run_android_with(api, &[]).await
+    }
+
+    /// `run_android` with `extra` arguments.
+    async fn run_android_with(api: &MockApi, extra: &[&str]) -> (i32, String) {
         let apks = tempdir().unwrap();
         let (app, test) = (apks.path().join("app.apk"), apks.path().join("test.apk"));
         std::fs::write(&app, "app").unwrap();
         std::fs::write(&test, "test").unwrap();
-        marathon_cloud(&[
-            "run",
-            "android",
-            "--application",
-            app.to_str().unwrap(),
-            "--test-application",
-            test.to_str().unwrap(),
-            "--api-key",
-            API_KEY,
-            "--base-url",
-            &api.base_url,
-            "--no-progress-bars",
-            "--wait",
-            "false",
-        ])
+        marathon_cloud(
+            &[
+                "run",
+                "android",
+                "--application",
+                app.to_str().unwrap(),
+                "--test-application",
+                test.to_str().unwrap(),
+                "--api-key",
+                API_KEY,
+                "--base-url",
+                &api.base_url,
+                "--no-progress-bars",
+                "--wait",
+                "false",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect::<Vec<_>>(),
+        )
         .await
     }
 
@@ -1264,5 +1282,118 @@ mod tests {
         assert_eq!(code, 1);
         assert_redacted("presigned upload", &stderr, &[credential, signature]);
         assert!(stderr.contains("X-Amz-Signature=<redacted>"), "{stderr}");
+    }
+
+    /// The body of the run `api` was asked to create, as JSON.
+    fn created_run(api: &MockApi) -> serde_json::Value {
+        let request = api
+            .requests()
+            .into_iter()
+            .find(|request| request.route == "POST /v2/run")
+            .expect("no POST /v2/run");
+        serde_json::from_str(&request.body).unwrap()
+    }
+
+    /// An API that takes uploads on `storage` and creates run-1.
+    async fn api_creating_runs(storage: &MockApi) -> MockApi {
+        MockApi::start([
+            (
+                "POST /v2/upload/presigned-url",
+                upload_url(storage, "/upload"),
+            ),
+            (
+                "POST /v2/run",
+                Reply::json(200, r#"{"run_id":"run-1","status":"queued"}"#),
+            ),
+        ])
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_sends_the_screen_recording_the_api_takes() {
+        let storage = MockApi::start([("PUT /upload", Reply::json(200, ""))]).await;
+        for (flag, sent) in [
+            ("on-failure", "on_failure"),
+            ("always", "always"),
+            ("never", "never"),
+        ] {
+            let api = api_creating_runs(&storage).await;
+
+            let (code, stderr) = run_android_with(&api, &["--screen-recording", flag]).await;
+
+            assert_eq!(code, 0, "{stderr}");
+            assert_eq!(created_run(&api)["screen_recording"], sent, "{flag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_leaves_screen_recording_to_the_api_without_the_flag() {
+        let storage = MockApi::start([("PUT /upload", Reply::json(200, ""))]).await;
+        let api = api_creating_runs(&storage).await;
+
+        let (code, stderr) = run_android(&api).await;
+
+        assert_eq!(code, 0, "{stderr}");
+        let run = created_run(&api);
+        assert!(run.get("screen_recording").is_none(), "{run}");
+    }
+
+    #[test]
+    fn every_run_command_takes_screen_recording() {
+        let commands: [&[&str]; 4] = [
+            &[
+                "run",
+                "android",
+                "--application",
+                "a.apk",
+                "--test-application",
+                "t.apk",
+            ],
+            &[
+                "run",
+                "ios",
+                "--application",
+                "a.zip",
+                "--test-application",
+                "t.zip",
+            ],
+            &[
+                "run",
+                "maestro",
+                "android",
+                "--application",
+                "a.apk",
+                "--test-application",
+                "flows",
+            ],
+            &[
+                "run",
+                "maestro",
+                "ios",
+                "--application",
+                "a.zip",
+                "--test-application",
+                "flows",
+            ],
+        ];
+        for command in commands {
+            for value in ["on-failure", "always", "never"] {
+                let mut args = vec!["marathon-cloud"];
+                args.extend_from_slice(command);
+                args.extend_from_slice(&["--api-key", "k", "--screen-recording", value]);
+                assert!(Cli::try_parse_from(args).is_ok(), "{command:?} {value}");
+            }
+            for value in ["on_failure", "sometimes", ""] {
+                let mut args = vec!["marathon-cloud"];
+                args.extend_from_slice(command);
+                args.extend_from_slice(&["--api-key", "k", "--screen-recording", value]);
+                let error = Cli::try_parse_from(args).err().expect(value);
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::InvalidValue,
+                    "{command:?} {value}"
+                );
+            }
+        }
     }
 }

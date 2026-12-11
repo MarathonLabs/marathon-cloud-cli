@@ -349,6 +349,7 @@ If you are interesting in library testing then please use advance mode with --li
             None,
             front_camera.map(|x| x.to_string()),
             back_camera.map(|x| x.to_string()),
+            common.screen_recording,
             formatter,
         )
         .await

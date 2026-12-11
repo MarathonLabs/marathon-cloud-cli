@@ -23,7 +23,7 @@ use tokio::io;
 
 use crate::{
     bundle::{ApplicationBundleReference, LibraryBundleReference},
-    cli::model::{BatchIsolation, LocalFileReference},
+    cli::model::{BatchIsolation, LocalFileReference, ScreenRecording},
     errors::{ApiError, EnvArgError, InputError},
     filtering::model::SparseMarathonfile,
     pull::PullFileConfig,
@@ -85,6 +85,7 @@ pub trait RapiClient {
         batch_isolation: Option<BatchIsolation>,
         front_camera: Option<String>,
         back_camera: Option<String>,
+        screen_recording: Option<ScreenRecording>,
     ) -> Result<String>;
     async fn get_run(&self, id: &str) -> Result<TestRun>;
 
@@ -178,6 +179,7 @@ impl RapiClient for RapiReqwestClient {
         batch_isolation: Option<BatchIsolation>,
         front_camera: Option<String>,
         back_camera: Option<String>,
+        screen_recording: Option<ScreenRecording>,
     ) -> Result<String> {
         let url = format!("{}/v2/run", self.base_url);
 
@@ -313,6 +315,7 @@ impl RapiClient for RapiReqwestClient {
             app_uninstall,
             front_camera,
             back_camera,
+            screen_recording: screen_recording.map(|value| value.api_value().to_owned()),
         };
 
         let response = self
@@ -847,6 +850,13 @@ struct CreateRunRequest {
     front_camera: Option<String>,
     #[serde(rename = "back_camera", default)]
     back_camera: Option<String>,
+    // Left out when not given, so the API's default applies.
+    #[serde(
+        rename = "screen_recording",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    screen_recording: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
