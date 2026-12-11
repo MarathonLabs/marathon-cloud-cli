@@ -3,7 +3,10 @@ use std::path::Path;
 use anyhow::Context;
 use async_zip::{tokio::write::ZipFileWriter, Compression, ZipEntryBuilder};
 use log::debug;
-use tokio::{fs::File, io::AsyncReadExt};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncWriteExt},
+};
 use walkdir::DirEntry;
 
 pub async fn zip_dir<T>(
@@ -41,5 +44,8 @@ where
         }
     }
     zip.close().await?;
+    // A tokio file hands its last write to a background thread: without the flush, the end of
+    // the archive can still be on its way to the disk when the file is read for the upload.
+    writer.flush().await?;
     Ok(())
 }

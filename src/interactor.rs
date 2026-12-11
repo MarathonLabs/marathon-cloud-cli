@@ -491,6 +491,7 @@ mod tests {
         let application = LocalFileReference {
             path: apk,
             md5: "md5".to_owned(),
+            staging: None,
         };
         let passed = TriggerTestRunInteractor {}
             .execute(
