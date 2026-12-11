@@ -153,8 +153,8 @@ pub(crate) async fn validate(
     for flow in flows {
         debug!("Validating flow: {}", &flow);
         let validated_flow = maestro::validate_flow(&test_application, flow)?;
-        debug!("Validated flow: {}", &validated_flow.to_string_lossy());
-        validated_flows.push(validated_flow.to_string_lossy().to_string());
+        debug!("Validated flow: {}", validated_flow);
+        validated_flows.push(validated_flow);
     }
 
     let application = validate::ensure_format(&application, &["apk"], &[], false).await?;
