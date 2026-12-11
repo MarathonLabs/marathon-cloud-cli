@@ -26,9 +26,13 @@ where
     for entry in it {
         let path = entry.path();
         let name = path.strip_prefix(prefix)?;
+        // Zip entry names separate folders with '/' on every OS (APPNOTE 4.4.17.1): with
+        // Windows' '\', unzip and the backend extract one file named `Runner.app\Info.plist`.
         let path_as_string = name
-            .to_str()
-            .map(str::to_owned)
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join("/"))
             .with_context(|| format!("{name:?} Is a Non UTF-8 Path"))?;
 
         if path.is_file() {
