@@ -62,9 +62,10 @@ jobs:
     name: Ensure 'cargo fmt' has been run
     runs-on: ubuntu-22.04
     steps:
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
       - uses: actions/checkout@v4
       - run: cargo fmt -- --check
 
@@ -77,10 +78,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install rust toolchain (v${{ needs.crate_metadata.outputs.msrv }})
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ needs.crate_metadata.outputs.msrv }}
-          components: clippy
+        env:
+          MSRV: ${{ needs.crate_metadata.outputs.msrv }}
+        run: |
+          rustup toolchain install "$MSRV" --profile minimal --component clippy
+          rustup default "$MSRV"
       - name: Run clippy (on minimum supported rust version to prevent warnings we can't fix)
         run: cargo clippy --locked --all-targets ${{ env.MSRV_FEATURES }}
       - name: Run tests
@@ -93,7 +95,9 @@ jobs:
       - name: Git checkout
         uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - name: Generate documentation
         run: mkdir -p target/release/man && OUT_DIR=target/release/man/ cargo run --bin marathon-cloud-mangen
       - name: Show man page
@@ -192,9 +196,15 @@ jobs:
           esac
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.job.target }}
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.job.target }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          # The macOS job builds a universal binary: TARGETS is a comma-separated list.
+          IFS=, read -ra targets <<< "$TARGETS"
+          rustup target add "${targets[@]}"
 
       - run: |
           cargo install --version ${{ env.CARGO_EDIT_VERSION }} cargo-edit
@@ -203,9 +213,17 @@ jobs:
 
       - name: Install cross
         if: matrix.job.use-cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CROSS_VERSION: v0.2.5
+        run: |
+          gh release download "$CROSS_VERSION" -R cross-rs/cross \
+            --pattern cross-x86_64-unknown-linux-gnu.tar.gz --dir "$RUNNER_TEMP"
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$RUNNER_TEMP/cross-x86_64-unknown-linux-gnu.tar.gz" -C "$HOME/.local/bin" cross
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cross" --version
 
       - name: Overwrite build command env variable
         if: matrix.job.use-cross
